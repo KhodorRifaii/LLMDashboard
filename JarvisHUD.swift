@@ -1302,42 +1302,46 @@ final class IslandPanel: NSPanel {
 struct IslandToastView: View {
     let note: IslandNotification
     let notchHeight: CGFloat
+    let notchWidth: CGFloat
+    let totalWidth: CGFloat
     let onTap: () -> Void
 
     var body: some View {
         let accent = note.isError
             ? Color(red: 1.0, green: 0.40, blue: 0.42)
             : Color(red: 0.24, green: 0.86, blue: 0.54)
-        let topPad = max(38, notchHeight + 4)
+        let earWidth = max(84, (totalWidth - notchWidth) / 2.0)
 
         VStack(spacing: 0) {
-            // Left & right "ears" flanking the physical MacBook notch
-            HStack {
+            // Left & right ears flanking the EXACT physical camera notch
+            HStack(spacing: 0) {
                 HStack(spacing: 5) {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(Color(red: 0.42, green: 0.75, blue: 1.0))
                     Text("Jarvis")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.82))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.92))
                 }
-                .padding(.leading, 18)
+                .frame(width: earWidth, height: notchHeight)
 
-                Spacer()
+                // Exact physical camera notch space (pitch black behind hardware notch)
+                Color.clear
+                    .frame(width: notchWidth, height: notchHeight)
 
                 HStack(spacing: 5) {
                     Circle()
                         .fill(accent)
-                        .frame(width: 6, height: 6)
-                    Text(note.isError ? "Error" : "Done")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .frame(width: 6.5, height: 6.5)
+                    Text(note.isError ? "Failed" : "Done")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundColor(accent)
                 }
-                .padding(.trailing, 18)
+                .frame(width: earWidth, height: notchHeight)
             }
-            .frame(height: topPad)
+            .frame(height: notchHeight)
 
-            // Main notification content sitting cleanly BELOW the physical camera notch
+            // Main notification body cleanly below the physical black notch
             HStack(spacing: 12) {
                 ZStack {
                     Circle()
@@ -1355,7 +1359,7 @@ struct IslandToastView: View {
                         .lineLimit(1)
                     Text(note.subtitle)
                         .font(.system(size: 11.5, weight: .regular))
-                        .foregroundColor(.white.opacity(0.70))
+                        .foregroundColor(.white.opacity(0.72))
                         .lineLimit(1)
                 }
 
@@ -1367,17 +1371,17 @@ struct IslandToastView: View {
                     Image(systemName: "arrow.up.right")
                         .font(.system(size: 9.5, weight: .bold))
                 }
-                .foregroundColor(.white.opacity(0.90))
+                .foregroundColor(.white.opacity(0.92))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(Capsule().fill(Color.white.opacity(0.12)))
-                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
+                .background(Capsule().fill(Color.white.opacity(0.13)))
+                .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 4)
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
             .padding(.bottom, 16)
         }
-        .frame(width: 420, height: topPad + 66)
+        .frame(width: totalWidth, height: notchHeight + 66)
         .background(
             UnevenRoundedRectangle(
                 topLeadingRadius: 0,
@@ -1396,7 +1400,7 @@ struct IslandToastView: View {
             )
             .stroke(
                 LinearGradient(
-                    colors: [Color.white.opacity(0.10), accent.opacity(0.55)],
+                    colors: [Color.black, accent.opacity(0.55)],
                     startPoint: .top,
                     endPoint: .bottom
                 ),
@@ -1532,11 +1536,15 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    private func notchScreen() -> NSScreen? {
+        NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
     private func showDynamicIslandToast(_ note: IslandNotification, forceShow: Bool) {
         if !forceShow && isTerminalVisibleOnCurrentSpace() {
             return
         }
-        guard let screen = NSScreen.main else { return }
+        guard let screen = notchScreen() else { return }
 
         islandDismissWork?.cancel()
         islandPanel?.orderOut(nil)
@@ -1544,11 +1552,15 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         let fullFrame = screen.frame
         let safeTop = screen.safeAreaInsets.top
         let notchHeight: CGFloat = safeTop > 0 ? safeTop : 36.0
-        let topPad = max(38.0, notchHeight + 4.0)
-        let toastW: CGFloat = 420
-        let toastH: CGFloat = topPad + 66
+        let leftArea = screen.auxiliaryTopLeftArea?.width ?? 0
+        let rightArea = screen.auxiliaryTopRightArea?.width ?? 0
+        let notchWidth: CGFloat = (leftArea > 0 && rightArea > 0)
+            ? max(160.0, fullFrame.width - leftArea - rightArea)
+            : 200.0
+        let toastW: CGFloat = max(420.0, notchWidth + 200.0)
+        let toastH: CGFloat = notchHeight + 66.0
         let x = fullFrame.midX - (toastW / 2.0)
-        let startY = fullFrame.maxY - topPad
+        let startY = fullFrame.maxY - notchHeight
         let endY = fullFrame.maxY - toastH
 
         let toastPanel = IslandPanel(
@@ -1563,7 +1575,12 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         toastPanel.hasShadow = false
         toastPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         toastPanel.contentView = NSHostingView(
-            rootView: IslandToastView(note: note, notchHeight: notchHeight) { [weak self] in
+            rootView: IslandToastView(
+                note: note,
+                notchHeight: notchHeight,
+                notchWidth: notchWidth,
+                totalWidth: toastW
+            ) { [weak self] in
                 self?.dismissDynamicIslandToast()
                 if let termApp = NSWorkspace.shared.runningApplications.first(where: {
                     self?.terminalBundles.contains($0.bundleIdentifier ?? "") == true
@@ -1577,9 +1594,9 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         self.islandPanel = toastPanel
 
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.30
+            ctx.duration = 0.28
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            toastPanel.animator().setFrameOrigin(NSPoint(x: x, y: endY))
+            toastPanel.animator().setFrame(NSRect(x: x, y: endY, width: toastW, height: toastH), display: true)
             toastPanel.animator().alphaValue = 1.0
         }
 
@@ -1587,21 +1604,21 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
             self?.dismissDynamicIslandToast()
         }
         islandDismissWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.5, execute: work)
     }
 
     private func dismissDynamicIslandToast() {
         islandDismissWork?.cancel()
         islandDismissWork = nil
-        guard let toastPanel = islandPanel, let screen = NSScreen.main else { return }
+        guard let toastPanel = islandPanel, let screen = notchScreen() else { return }
         let safeTop = screen.safeAreaInsets.top
-        let topPad = max(38.0, (safeTop > 0 ? safeTop : 36.0) + 4.0)
-        let hideY = screen.frame.maxY - topPad
-        let x = toastPanel.frame.origin.x
+        let notchHeight: CGFloat = safeTop > 0 ? safeTop : 36.0
+        let hideY = screen.frame.maxY - notchHeight
+        let frame = toastPanel.frame
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.20
+            ctx.duration = 0.22
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            toastPanel.animator().setFrameOrigin(NSPoint(x: x, y: hideY))
+            toastPanel.animator().setFrame(NSRect(x: frame.origin.x, y: hideY, width: frame.width, height: frame.height), display: true)
             toastPanel.animator().alphaValue = 0.0
         }, completionHandler: { [weak self] in
             Task { @MainActor in
