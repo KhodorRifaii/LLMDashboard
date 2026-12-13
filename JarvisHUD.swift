@@ -576,7 +576,7 @@ final class JarvisHUDModel: ObservableObject {
             guard line.contains(" agent="), line.contains(" tokens=") else { continue }
 
             // Extract optional quoted err="..." and task="..." suffixes before whitespace splitting
-            var taskTitle = "Headless agent run"
+            var taskTitle = "Background task (before title logging)"
             var errorReason: String? = nil
             var parseLine = line
             if let errRange = parseLine.range(of: " err=\"") {
