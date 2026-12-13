@@ -1289,13 +1289,57 @@ struct JarvisHUDView: View {
     }
 }
 
-// MARK: - Dynamic Island Notification Pill (macOS Notch-hugging HUD)
+// MARK: - Dynamic Island Notification Pill (Apple NotchNook-style concave top shoulders)
 
 final class IslandPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         return frameRect
+    }
+}
+
+/// Custom Dynamic Island silhouette with concave top shoulders that flare seamlessly
+/// into the MacBook Pro bezel and smooth continuous bottom corners.
+struct NotchIslandShape: Shape {
+    var topShoulder: CGFloat = 14
+    var bottomRadius: CGFloat = 26
+
+    func path(in rect: CGRect) -> Path {
+        let s = topShoulder
+        let r = bottomRadius
+        var p = Path()
+
+        // Start at far top-left bezel edge
+        p.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        // Concave flare inward from top-left bezel down into left wall
+        p.addQuadCurve(
+            to: CGPoint(x: rect.minX + s, y: rect.minY + s),
+            control: CGPoint(x: rect.minX + s, y: rect.minY)
+        )
+        // Left wall down to bottom-left curve
+        p.addLine(to: CGPoint(x: rect.minX + s, y: rect.maxY - r))
+        // Smooth bottom-left corner
+        p.addQuadCurve(
+            to: CGPoint(x: rect.minX + s + r, y: rect.maxY),
+            control: CGPoint(x: rect.minX + s, y: rect.maxY)
+        )
+        // Bottom edge across
+        p.addLine(to: CGPoint(x: rect.maxX - s - r, y: rect.maxY))
+        // Smooth bottom-right corner
+        p.addQuadCurve(
+            to: CGPoint(x: rect.maxX - s, y: rect.maxY - r),
+            control: CGPoint(x: rect.maxX - s, y: rect.maxY)
+        )
+        // Right wall up to top-right concave flare
+        p.addLine(to: CGPoint(x: rect.maxX - s, y: rect.minY + s))
+        // Concave flare outward into top-right bezel
+        p.addQuadCurve(
+            to: CGPoint(x: rect.maxX, y: rect.minY),
+            control: CGPoint(x: rect.maxX - s, y: rect.minY)
+        )
+        p.closeSubpath()
+        return p
     }
 }
 
@@ -1308,45 +1352,60 @@ struct IslandToastView: View {
 
     var body: some View {
         let accent = note.isError
-            ? Color(red: 1.0, green: 0.40, blue: 0.42)
-            : Color(red: 0.24, green: 0.86, blue: 0.54)
-        let earWidth = max(84, (totalWidth - notchWidth) / 2.0)
+            ? Color(red: 1.0, green: 0.42, blue: 0.45)
+            : Color(red: 0.22, green: 0.88, blue: 0.56)
+        let shoulder: CGFloat = 14
+        let innerWidth = totalWidth - (shoulder * 2)
+        let earWidth = max(76, (innerWidth - notchWidth) / 2.0)
 
         VStack(spacing: 0) {
-            // Left & right ears flanking the EXACT physical camera notch
+            // Left & right ears flanking the exact physical MacBook camera notch
             HStack(spacing: 0) {
                 HStack(spacing: 5) {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Color(red: 0.42, green: 0.75, blue: 1.0))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(Color(red: 0.45, green: 0.78, blue: 1.0))
                     Text("Jarvis")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.92))
+                        .foregroundColor(.white.opacity(0.90))
                 }
                 .frame(width: earWidth, height: notchHeight)
 
-                // Exact physical camera notch space (pitch black behind hardware notch)
                 Color.clear
                     .frame(width: notchWidth, height: notchHeight)
 
                 HStack(spacing: 5) {
                     Circle()
                         .fill(accent)
-                        .frame(width: 6.5, height: 6.5)
+                        .frame(width: 6, height: 6)
+                        .shadow(color: accent.opacity(0.8), radius: 4)
                     Text(note.isError ? "Failed" : "Done")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                         .foregroundColor(accent)
                 }
                 .frame(width: earWidth, height: notchHeight)
             }
             .frame(height: notchHeight)
 
-            // Main notification body cleanly below the physical black notch
+            // Subtle hair-thin separator below the notch line
+            Rectangle()
+                .fill(Color.white.opacity(0.06))
+                .frame(height: 0.5)
+                .padding(.horizontal, 26)
+
+            // Notification body cleanly below the notch
             HStack(spacing: 12) {
                 ZStack {
                     Circle()
-                        .fill(accent.opacity(0.16))
-                        .frame(width: 34, height: 34)
+                        .fill(
+                            RadialGradient(
+                                colors: [accent.opacity(0.32), accent.opacity(0.05)],
+                                center: .center,
+                                startRadius: 2,
+                                endRadius: 20
+                            )
+                        )
+                        .frame(width: 36, height: 36)
                     Image(systemName: note.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundColor(accent)
@@ -1354,60 +1413,56 @@ struct IslandToastView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(note.title)
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .foregroundColor(.white)
                         .lineLimit(1)
                     Text(note.subtitle)
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundColor(.white.opacity(0.72))
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundColor(.white.opacity(0.65))
                         .lineLimit(1)
                 }
 
-                Spacer(minLength: 6)
+                Spacer(minLength: 8)
 
                 HStack(spacing: 4) {
                     Text("Open")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                     Image(systemName: "arrow.up.right")
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                 }
                 .foregroundColor(.white.opacity(0.92))
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 11)
                 .padding(.vertical, 6)
-                .background(Capsule().fill(Color.white.opacity(0.13)))
-                .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                .background(
+                    Capsule()
+                        .fill(Color.white.opacity(0.11))
+                )
+                .overlay(
+                    Capsule()
+                        .stroke(Color.white.opacity(0.14), lineWidth: 0.75)
+                )
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 8)
-            .padding(.bottom, 16)
+            .padding(.horizontal, 26)
+            .padding(.top, 10)
+            .padding(.bottom, 15)
         }
         .frame(width: totalWidth, height: notchHeight + 66)
         .background(
-            UnevenRoundedRectangle(
-                topLeadingRadius: 0,
-                bottomLeadingRadius: 26,
-                bottomTrailingRadius: 26,
-                topTrailingRadius: 0
-            )
-            .fill(Color.black)
+            NotchIslandShape(topShoulder: shoulder, bottomRadius: 26)
+                .fill(Color.black)
         )
         .overlay(
-            UnevenRoundedRectangle(
-                topLeadingRadius: 0,
-                bottomLeadingRadius: 26,
-                bottomTrailingRadius: 26,
-                topTrailingRadius: 0
-            )
-            .stroke(
-                LinearGradient(
-                    colors: [Color.black, accent.opacity(0.55)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 1.2
-            )
+            NotchIslandShape(topShoulder: shoulder, bottomRadius: 26)
+                .stroke(
+                    LinearGradient(
+                        colors: [Color.clear, Color.white.opacity(0.08), accent.opacity(0.35)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.9
+                )
         )
-        .shadow(color: Color.black.opacity(0.75), radius: 22, x: 0, y: 10)
+        .shadow(color: Color.black.opacity(0.75), radius: 24, x: 0, y: 12)
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
     }
