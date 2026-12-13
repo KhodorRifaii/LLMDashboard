@@ -1289,7 +1289,15 @@ struct JarvisHUDView: View {
     }
 }
 
-// MARK: - Dynamic Island Notification Pill (shown at top notch when Terminal is not active)
+// MARK: - Dynamic Island Notification Pill (macOS Notch-hugging HUD)
+
+final class IslandPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        return frameRect
+    }
+}
 
 struct IslandToastView: View {
     let note: IslandNotification
@@ -1298,58 +1306,104 @@ struct IslandToastView: View {
 
     var body: some View {
         let accent = note.isError
-            ? Color(red: 1.0, green: 0.38, blue: 0.36)
-            : Color(red: 0.25, green: 0.85, blue: 0.48)
+            ? Color(red: 1.0, green: 0.40, blue: 0.42)
+            : Color(red: 0.24, green: 0.86, blue: 0.54)
+        let topPad = max(38, notchHeight + 4)
 
         VStack(spacing: 0) {
-            // Reserve exact notch height so content always sits cleanly below the physical camera notch
-            Color.clear.frame(height: max(8, notchHeight))
+            // Left & right "ears" flanking the physical MacBook notch
+            HStack {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(Color(red: 0.42, green: 0.75, blue: 1.0))
+                    Text("Jarvis")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.82))
+                }
+                .padding(.leading, 18)
 
-            HStack(spacing: 11) {
-                Image(systemName: note.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(accent)
+                Spacer()
+
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(accent)
+                        .frame(width: 6, height: 6)
+                    Text(note.isError ? "Error" : "Done")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(accent)
+                }
+                .padding(.trailing, 18)
+            }
+            .frame(height: topPad)
+
+            // Main notification content sitting cleanly BELOW the physical camera notch
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(accent.opacity(0.16))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: note.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(accent)
+                }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(note.title)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(.white)
                         .lineLimit(1)
                     Text(note.subtitle)
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.white.opacity(0.68))
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundColor(.white.opacity(0.70))
                         .lineLimit(1)
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
 
-                Image(systemName: "terminal")
-                    .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.45))
+                HStack(spacing: 4) {
+                    Text("Open")
+                        .font(.system(size: 11, weight: .semibold))
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 9.5, weight: .bold))
+                }
+                .foregroundColor(.white.opacity(0.90))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(Color.white.opacity(0.12)))
+                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
             }
             .padding(.horizontal, 18)
-            .padding(.bottom, 12)
+            .padding(.top, 4)
+            .padding(.bottom, 16)
         }
-        .frame(width: 380, height: max(8, notchHeight) + 56)
+        .frame(width: 420, height: topPad + 66)
         .background(
             UnevenRoundedRectangle(
                 topLeadingRadius: 0,
-                bottomLeadingRadius: 22,
-                bottomTrailingRadius: 22,
+                bottomLeadingRadius: 26,
+                bottomTrailingRadius: 26,
                 topTrailingRadius: 0
             )
-            .fill(Color.black.opacity(0.98))
+            .fill(Color.black)
         )
         .overlay(
             UnevenRoundedRectangle(
                 topLeadingRadius: 0,
-                bottomLeadingRadius: 22,
-                bottomTrailingRadius: 22,
+                bottomLeadingRadius: 26,
+                bottomTrailingRadius: 26,
                 topTrailingRadius: 0
             )
-            .stroke(accent.opacity(0.55), lineWidth: 1)
+            .stroke(
+                LinearGradient(
+                    colors: [Color.white.opacity(0.10), accent.opacity(0.55)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 1.2
+            )
         )
-        .shadow(color: Color.black.opacity(0.65), radius: 18, x: 0, y: 8)
+        .shadow(color: Color.black.opacity(0.75), radius: 22, x: 0, y: 10)
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
     }
@@ -1488,14 +1542,16 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         islandPanel?.orderOut(nil)
 
         let fullFrame = screen.frame
-        let notchHeight = max(32.0, fullFrame.maxY - screen.visibleFrame.maxY)
-        let toastW: CGFloat = 380
-        let toastH: CGFloat = notchHeight + 56
+        let safeTop = screen.safeAreaInsets.top
+        let notchHeight: CGFloat = safeTop > 0 ? safeTop : 36.0
+        let topPad = max(38.0, notchHeight + 4.0)
+        let toastW: CGFloat = 420
+        let toastH: CGFloat = topPad + 66
         let x = fullFrame.midX - (toastW / 2.0)
-        let startY = fullFrame.maxY - notchHeight
+        let startY = fullFrame.maxY - topPad
         let endY = fullFrame.maxY - toastH
 
-        let toastPanel = NSPanel(
+        let toastPanel = IslandPanel(
             contentRect: NSRect(x: x, y: startY, width: toastW, height: toastH),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -1521,7 +1577,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         self.islandPanel = toastPanel
 
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.28
+            ctx.duration = 0.30
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             toastPanel.animator().setFrameOrigin(NSPoint(x: x, y: endY))
             toastPanel.animator().alphaValue = 1.0
@@ -1538,8 +1594,9 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         islandDismissWork?.cancel()
         islandDismissWork = nil
         guard let toastPanel = islandPanel, let screen = NSScreen.main else { return }
-        let notchHeight = max(32.0, screen.frame.maxY - screen.visibleFrame.maxY)
-        let hideY = screen.frame.maxY - notchHeight
+        let safeTop = screen.safeAreaInsets.top
+        let topPad = max(38.0, (safeTop > 0 ? safeTop : 36.0) + 4.0)
+        let hideY = screen.frame.maxY - topPad
         let x = toastPanel.frame.origin.x
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.20
