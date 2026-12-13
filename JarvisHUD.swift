@@ -1293,6 +1293,7 @@ struct JarvisHUDView: View {
 
 struct IslandToastView: View {
     let note: IslandNotification
+    let notchHeight: CGFloat
     let onTap: () -> Void
 
     var body: some View {
@@ -1300,40 +1301,55 @@ struct IslandToastView: View {
             ? Color(red: 1.0, green: 0.38, blue: 0.36)
             : Color(red: 0.25, green: 0.85, blue: 0.48)
 
-        HStack(spacing: 10) {
-            Image(systemName: note.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(accent)
+        VStack(spacing: 0) {
+            // Reserve exact notch height so content always sits cleanly below the physical camera notch
+            Color.clear.frame(height: max(8, notchHeight))
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(note.title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                Text(note.subtitle)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.white.opacity(0.65))
-                    .lineLimit(1)
+            HStack(spacing: 11) {
+                Image(systemName: note.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(accent)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(note.title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Text(note.subtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.white.opacity(0.68))
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "terminal")
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.45))
             }
-
-            Spacer(minLength: 4)
-
-            Image(systemName: "terminal")
-                .font(.system(size: 11))
-                .foregroundColor(.white.opacity(0.42))
+            .padding(.horizontal, 18)
+            .padding(.bottom, 12)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .frame(width: 360, height: 54)
+        .frame(width: 380, height: max(8, notchHeight) + 56)
         .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(Color(red: 0.04, green: 0.05, blue: 0.07).opacity(0.97))
+            UnevenRoundedRectangle(
+                topLeadingRadius: 0,
+                bottomLeadingRadius: 22,
+                bottomTrailingRadius: 22,
+                topTrailingRadius: 0
+            )
+            .fill(Color.black.opacity(0.98))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(accent.opacity(0.55), lineWidth: 1)
+            UnevenRoundedRectangle(
+                topLeadingRadius: 0,
+                bottomLeadingRadius: 22,
+                bottomTrailingRadius: 22,
+                topTrailingRadius: 0
+            )
+            .stroke(accent.opacity(0.55), lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(0.55), radius: 16, x: 0, y: 6)
+        .shadow(color: Color.black.opacity(0.65), radius: 18, x: 0, y: 8)
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
     }
@@ -1351,6 +1367,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
     private var panel: EdgeDrawerPanel?
     private var islandPanel: NSPanel?
     private var islandDismissWork: DispatchWorkItem?
+    private var testSignalSource: DispatchSourceSignal?
     private var model: JarvisHUDModel?
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
@@ -1422,6 +1439,22 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         panel.orderFrontRegardless()
         model.startPolling()
         registerHotKey()
+
+        // Allow instant preview via `pkill -USR1 -f JarvisHUD`
+        signal(SIGUSR1, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        src.setEventHandler { [weak self] in
+            self?.showDynamicIslandToast(
+                IslandNotification(
+                    title: "Jarvis finished · 1.42M today",
+                    subtitle: "Dynamic Island notification is live (click to open Terminal)",
+                    isError: false
+                ),
+                forceShow: true
+            )
+        }
+        src.resume()
+        self.testSignalSource = src
     }
 
     private func isTerminalVisibleOnCurrentSpace() -> Bool {
@@ -1454,12 +1487,13 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         islandDismissWork?.cancel()
         islandPanel?.orderOut(nil)
 
-        let toastW: CGFloat = 360
-        let toastH: CGFloat = 54
         let fullFrame = screen.frame
+        let notchHeight = max(32.0, fullFrame.maxY - screen.visibleFrame.maxY)
+        let toastW: CGFloat = 380
+        let toastH: CGFloat = notchHeight + 56
         let x = fullFrame.midX - (toastW / 2.0)
-        let startY = fullFrame.maxY - 6.0
-        let endY = fullFrame.maxY - toastH - 12.0
+        let startY = fullFrame.maxY - notchHeight
+        let endY = fullFrame.maxY - toastH
 
         let toastPanel = NSPanel(
             contentRect: NSRect(x: x, y: startY, width: toastW, height: toastH),
@@ -1467,13 +1501,13 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        toastPanel.level = .statusBar
+        toastPanel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)))
         toastPanel.isOpaque = false
         toastPanel.backgroundColor = .clear
         toastPanel.hasShadow = false
-        toastPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        toastPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         toastPanel.contentView = NSHostingView(
-            rootView: IslandToastView(note: note) { [weak self] in
+            rootView: IslandToastView(note: note, notchHeight: notchHeight) { [weak self] in
                 self?.dismissDynamicIslandToast()
                 if let termApp = NSWorkspace.shared.runningApplications.first(where: {
                     self?.terminalBundles.contains($0.bundleIdentifier ?? "") == true
@@ -1487,7 +1521,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         self.islandPanel = toastPanel
 
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.24
+            ctx.duration = 0.28
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             toastPanel.animator().setFrameOrigin(NSPoint(x: x, y: endY))
             toastPanel.animator().alphaValue = 1.0
@@ -1504,7 +1538,8 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         islandDismissWork?.cancel()
         islandDismissWork = nil
         guard let toastPanel = islandPanel, let screen = NSScreen.main else { return }
-        let hideY = screen.frame.maxY - 6.0
+        let notchHeight = max(32.0, screen.frame.maxY - screen.visibleFrame.maxY)
+        let hideY = screen.frame.maxY - notchHeight
         let x = toastPanel.frame.origin.x
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.20
