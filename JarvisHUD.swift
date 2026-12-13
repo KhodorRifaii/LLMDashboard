@@ -104,6 +104,10 @@ final class JarvisHUDModel: ObservableObject {
 
     var onExpandChange: ((Bool) -> Void)?
     var onResetPositionAndSize: (() -> Void)?
+    var onDragStart: (() -> Void)?
+    var onDragMove: ((CGFloat, CGFloat) -> Void)?
+    var onDragEnd: (() -> Void)?
+    var dragStartMouse: NSPoint? = nil
 
     var groupedRecentAgents: [AgentGroup] {
         var order: [String] = []
@@ -637,31 +641,76 @@ struct JarvisHUDView: View {
                 .stroke(Color.white.opacity(0.20), lineWidth: 1)
         )
         .contentShape(Rectangle())
-        .onTapGesture {
-            model.setExpanded(true)
-        }
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    if model.dragStartMouse == nil {
+                        model.dragStartMouse = NSEvent.mouseLocation
+                        model.onDragStart?()
+                    }
+                    if let start = model.dragStartMouse {
+                        let cur = NSEvent.mouseLocation
+                        let dx = cur.x - start.x
+                        let dy = cur.y - start.y
+                        if hypot(dx, dy) >= 3 {
+                            model.onDragMove?(dx, dy)
+                        }
+                    }
+                }
+                .onEnded { _ in
+                    if let start = model.dragStartMouse {
+                        let cur = NSEvent.mouseLocation
+                        let moved = hypot(cur.x - start.x, cur.y - start.y)
+                        model.dragStartMouse = nil
+                        model.onDragEnd?()
+                        if moved < 4 {
+                            model.setExpanded(true)
+                        }
+                    }
+                }
+        )
         .help("Click to open Jarvis HUD · Drag to move anywhere (Cmd+Shift+J)")
     }
 
     // Full frosted dark-glass side-edge HUD drawer
     private var expandedDrawer: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Top bar
+            // Top bar (drag handle — grab anywhere on header to move the HUD freely!)
             HStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(Color(red: 0.38, green: 0.72, blue: 1.0))
-                Text("Jarvis HUD")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(.white)
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(Color(red: 0.38, green: 0.72, blue: 1.0))
+                    Text("Jarvis HUD")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
 
-                // Live Telegram / Brain status dot
-                Circle()
-                    .fill(model.brain.telegramRunning ? Color(red: 0.25, green: 0.85, blue: 0.48) : Color.orange)
-                    .frame(width: 7, height: 7)
-                    .help(model.brain.telegramRunning ? "Jarvis + Telegram online" : "Telegram offline")
+                    // Live Telegram / Brain status dot
+                    Circle()
+                        .fill(model.brain.telegramRunning ? Color(red: 0.25, green: 0.85, blue: 0.48) : Color.orange)
+                        .frame(width: 7, height: 7)
+                        .help(model.brain.telegramRunning ? "Jarvis + Telegram online" : "Telegram offline")
 
-                Spacer()
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 2)
+                        .onChanged { _ in
+                            if model.dragStartMouse == nil {
+                                model.dragStartMouse = NSEvent.mouseLocation
+                                model.onDragStart?()
+                            }
+                            if let start = model.dragStartMouse {
+                                let cur = NSEvent.mouseLocation
+                                model.onDragMove?(cur.x - start.x, cur.y - start.y)
+                            }
+                        }
+                        .onEnded { _ in
+                            model.dragStartMouse = nil
+                            model.onDragEnd?()
+                        }
+                )
 
                 Button(action: { model.onResetPositionAndSize?() }) {
                     Image(systemName: "arrow.uturn.backward")
@@ -1057,6 +1106,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeyHandlerRef: EventHandlerRef?
     private var savedExpandedFrame: NSRect?
     private var savedCollapsedOrigin: NSPoint?
+    private var dragStartPanelOrigin: NSPoint?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let model = JarvisHUDModel()
@@ -1088,6 +1138,22 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         }
         model.onResetPositionAndSize = { [weak self] in
             self?.resetToDefaultFrame(animated: true)
+        }
+        model.onDragStart = { [weak self] in
+            self?.dragStartPanelOrigin = self?.panel?.frame.origin
+        }
+        model.onDragMove = { [weak self] dx, dy in
+            guard let self, let panel = self.panel, let start = self.dragStartPanelOrigin else { return }
+            panel.setFrameOrigin(NSPoint(x: start.x + dx, y: start.y + dy))
+        }
+        model.onDragEnd = { [weak self] in
+            guard let self, let panel = self.panel, let model = self.model else { return }
+            self.dragStartPanelOrigin = nil
+            if model.isExpanded {
+                self.savedExpandedFrame = panel.frame
+            } else {
+                self.savedCollapsedOrigin = panel.frame.origin
+            }
         }
 
         resetToDefaultFrame(animated: false)
