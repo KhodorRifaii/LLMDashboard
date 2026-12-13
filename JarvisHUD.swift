@@ -820,17 +820,24 @@ struct JarvisHUDView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(.white)
 
-                    // Live Jarvis token count right next to his name
-                    if model.jarvisTodayTokens > 0 {
-                        let jTok = model.jarvisTodayTokens >= 1000
-                            ? String(format: "%.1fk", Double(model.jarvisTodayTokens) / 1000.0)
-                            : "\(model.jarvisTodayTokens)"
-                        Text("\(jTok) tok")
+                    // Total tokens used across everything today (Jarvis + all agents)
+                    if model.todayTokens > 0 {
+                        let totalStr: String = {
+                            if model.todayTokens >= 1_000_000 {
+                                return String(format: "%.2fM", Double(model.todayTokens) / 1_000_000.0)
+                            } else if model.todayTokens >= 1_000 {
+                                return String(format: "%.1fk", Double(model.todayTokens) / 1_000.0)
+                            } else {
+                                return "\(model.todayTokens)"
+                            }
+                        }()
+                        Text("\(totalStr) tok")
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundColor(Color(red: 0.38, green: 0.72, blue: 1.0))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Capsule().fill(Color(red: 0.38, green: 0.72, blue: 1.0).opacity(0.14)))
+                            .help("Total tokens used across Jarvis and all agents today")
                     }
 
                     // Live Telegram / Brain status dot
