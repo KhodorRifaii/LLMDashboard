@@ -37,6 +37,12 @@ struct LiveJarvisInfo: Equatable {
     var lastTurnTime: String = ""
 }
 
+struct IslandNotification: Equatable {
+    let title: String
+    let subtitle: String
+    let isError: Bool
+}
+
 struct TaskRecord: Identifiable, Equatable {
     let id: String
     let timestamp: String
@@ -47,6 +53,7 @@ struct TaskRecord: Identifiable, Equatable {
     let durationSec: Double
     let tokens: Int
     let taskTitle: String
+    let errorReason: String?
 
     var formattedTokens: String {
         if tokens >= 1_000_000 {
@@ -101,7 +108,12 @@ final class JarvisHUDModel: ObservableObject {
     var onDragStart: (() -> Void)?
     var onDragMove: ((CGFloat, CGFloat) -> Void)?
     var onDragEnd: (() -> Void)?
+    var onIslandNotify: ((IslandNotification) -> Void)?
     var dragStartMouse: NSPoint? = nil
+
+    private var seenTaskIDs = Set<String>()
+    private var didSeedTasks: Bool = false
+    private var wasJarvisWorking: Bool = false
 
     func toggleTaskDetail(_ id: String) {
         if expandedTaskIDs.contains(id) {
@@ -196,6 +208,34 @@ final class JarvisHUDModel: ObservableObject {
                 tf.dateFormat = "HH:mm:ss"
                 self.lastUpdated = tf.string(from: Date())
                 self.persistUsageMemory(dailyHistory: dailyHist, todayByAgent: mergedByAgent, force: false)
+
+                // Notify via Dynamic Island if a new agent task finished/failed or Jarvis finished working
+                if !self.didSeedTasks {
+                    self.seenTaskIDs = Set(tasks.map(\.id))
+                    self.didSeedTasks = true
+                } else if let newest = tasks.first, !self.seenTaskIDs.contains(newest.id) {
+                    for t in tasks { self.seenTaskIDs.insert(t.id) }
+                    let failed = (newest.status != "SUCCESS")
+                    let title = failed
+                        ? "\(newest.agent) failed · \(newest.formattedDuration)"
+                        : "\(newest.agent) finished · \(newest.formattedTokens) (\(newest.formattedDuration))"
+                    let sub = failed
+                        ? (newest.errorReason ?? newest.taskTitle)
+                        : newest.taskTitle
+                    self.onIslandNotify?(IslandNotification(title: title, subtitle: sub, isError: failed))
+                } else if self.wasJarvisWorking && !liveJ.isWorking {
+                    let tokStr = totalJarvisTok >= 1000
+                        ? String(format: "%.1fk tok today", Double(totalJarvisTok) / 1000.0)
+                        : "\(totalJarvisTok) tok today"
+                    self.onIslandNotify?(
+                        IslandNotification(
+                            title: "Jarvis finished",
+                            subtitle: "\(liveJ.model) · \(tokStr)",
+                            isError: false
+                        )
+                    )
+                }
+                self.wasJarvisWorking = liveJ.isWorking
             }
         }
     }
@@ -535,16 +575,25 @@ final class JarvisHUDModel: ObservableObject {
             let line = String(raw)
             guard line.contains(" agent="), line.contains(" tokens=") else { continue }
 
-            // Extract optional quoted task="..." suffix before whitespace splitting
+            // Extract optional quoted err="..." and task="..." suffixes before whitespace splitting
             var taskTitle = "Headless agent run"
+            var errorReason: String? = nil
             var parseLine = line
-            if let range = line.range(of: " task=\"") {
-                let after = line[range.upperBound...]
+            if let errRange = parseLine.range(of: " err=\"") {
+                let afterErr = parseLine[errRange.upperBound...]
+                if let endQuote = afterErr.firstIndex(of: "\"") {
+                    let extracted = String(afterErr[..<endQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !extracted.isEmpty { errorReason = extracted }
+                }
+                parseLine = String(parseLine[..<errRange.lowerBound])
+            }
+            if let range = parseLine.range(of: " task=\"") {
+                let after = parseLine[range.upperBound...]
                 if let endQuote = after.lastIndex(of: "\"") {
                     let extracted = String(after[..<endQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !extracted.isEmpty { taskTitle = extracted }
                 }
-                parseLine = String(line[..<range.lowerBound])
+                parseLine = String(parseLine[..<range.lowerBound])
             }
 
             let parts = parseLine.split(separator: " ").map(String.init)
@@ -565,6 +614,9 @@ final class JarvisHUDModel: ObservableObject {
             let durStr = (map["dur"] ?? "0s").replacingOccurrences(of: "s", with: "")
             let dur = Double(durStr) ?? 0.0
             let tok = Int(map["tokens"] ?? "0") ?? 0
+            if status != "SUCCESS" && errorReason == nil {
+                errorReason = "Failed (status: \(status)) — check ~/Library/Logs/jarvis-agy.log"
+            }
 
             dailyTokMap[dateStr, default: 0] += tok
             dailyDurMap[dateStr, default: 0.0] += dur
@@ -586,7 +638,8 @@ final class JarvisHUDModel: ObservableObject {
                     status: status,
                     durationSec: dur,
                     tokens: tok,
-                    taskTitle: taskTitle
+                    taskTitle: taskTitle,
+                    errorReason: errorReason
                 )
             )
         }
@@ -1090,15 +1143,31 @@ struct JarvisHUDView: View {
                                                 Image(systemName: isOpen ? "chevron.down" : "chevron.right")
                                                     .font(.system(size: 8.5, weight: .semibold))
                                                     .foregroundColor(.white.opacity(0.42))
-                                                Image(systemName: t.status == "SUCCESS" ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                                Image(systemName: t.status == "SUCCESS" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                                     .font(.system(size: 10.5))
                                                     .foregroundColor(t.status == "SUCCESS" ? Color(red: 0.25, green: 0.85, blue: 0.48) : Color(red: 1.0, green: 0.40, blue: 0.38))
-                                                Text(t.agent)
-                                                    .font(.system(size: 12, weight: .semibold))
-                                                    .foregroundColor(.white)
-                                                Text(t.timestamp)
-                                                    .font(.system(size: 9.5, design: .monospaced))
-                                                    .foregroundColor(.white.opacity(0.38))
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    HStack(spacing: 5) {
+                                                        Text(t.agent)
+                                                            .font(.system(size: 12, weight: .semibold))
+                                                            .foregroundColor(.white)
+                                                        if t.status != "SUCCESS" {
+                                                            Text("FAILED")
+                                                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                                                .foregroundColor(Color(red: 1.0, green: 0.42, blue: 0.40))
+                                                                .padding(.horizontal, 4)
+                                                                .padding(.vertical, 1)
+                                                                .background(Capsule().fill(Color(red: 1.0, green: 0.35, blue: 0.35).opacity(0.18)))
+                                                        }
+                                                        Text(t.timestamp)
+                                                            .font(.system(size: 9.5, design: .monospaced))
+                                                            .foregroundColor(.white.opacity(0.38))
+                                                    }
+                                                    Text(t.taskTitle)
+                                                        .font(.system(size: 10))
+                                                        .foregroundColor(.white.opacity(0.55))
+                                                        .lineLimit(1)
+                                                }
                                                 Spacer()
                                                 Text(t.formattedTokens)
                                                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -1111,11 +1180,25 @@ struct JarvisHUDView: View {
                                         .buttonStyle(.plain)
 
                                         if isOpen {
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(t.taskTitle)
+                                            VStack(alignment: .leading, spacing: 5) {
+                                                Text("Task: \(t.taskTitle)")
                                                     .font(.system(size: 11, weight: .medium))
-                                                    .foregroundColor(.white.opacity(0.88))
+                                                    .foregroundColor(.white.opacity(0.90))
                                                     .fixedSize(horizontal: false, vertical: true)
+                                                if let err = t.errorReason {
+                                                    HStack(spacing: 5) {
+                                                        Image(systemName: "xmark.octagon.fill")
+                                                            .font(.system(size: 10))
+                                                            .foregroundColor(Color(red: 1.0, green: 0.42, blue: 0.40))
+                                                        Text(err)
+                                                            .font(.system(size: 10, weight: .medium))
+                                                            .foregroundColor(Color(red: 1.0, green: 0.55, blue: 0.52))
+                                                            .fixedSize(horizontal: false, vertical: true)
+                                                    }
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 4)
+                                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(red: 1.0, green: 0.30, blue: 0.30).opacity(0.14)))
+                                                }
                                                 HStack(spacing: 8) {
                                                     Text("Model: \(t.fullModel)")
                                                         .font(.system(size: 9.5, design: .monospaced))
@@ -1199,6 +1282,56 @@ struct JarvisHUDView: View {
     }
 }
 
+// MARK: - Dynamic Island Notification Pill (shown at top notch when Terminal is not active)
+
+struct IslandToastView: View {
+    let note: IslandNotification
+    let onTap: () -> Void
+
+    var body: some View {
+        let accent = note.isError
+            ? Color(red: 1.0, green: 0.38, blue: 0.36)
+            : Color(red: 0.25, green: 0.85, blue: 0.48)
+
+        HStack(spacing: 10) {
+            Image(systemName: note.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(accent)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(note.title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Text(note.subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.white.opacity(0.65))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Image(systemName: "terminal")
+                .font(.system(size: 11))
+                .foregroundColor(.white.opacity(0.42))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(width: 360, height: 54)
+        .background(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(Color(red: 0.04, green: 0.05, blue: 0.07).opacity(0.97))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(accent.opacity(0.55), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.55), radius: 16, x: 0, y: 6)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onTap)
+    }
+}
+
 // MARK: - Window & App Delegate
 
 final class EdgeDrawerPanel: NSPanel {
@@ -1209,12 +1342,23 @@ final class EdgeDrawerPanel: NSPanel {
 @MainActor
 final class HUDAppDelegate: NSObject, NSApplicationDelegate {
     private var panel: EdgeDrawerPanel?
+    private var islandPanel: NSPanel?
+    private var islandDismissWork: DispatchWorkItem?
     private var model: JarvisHUDModel?
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
     private var savedExpandedFrame: NSRect?
     private var savedCollapsedOrigin: NSPoint?
     private var dragStartPanelOrigin: NSPoint?
+
+    private let terminalBundles: Set<String> = [
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "dev.warp.Warp-Stable",
+        "net.kovidgoyal.kitty",
+        "com.github.wez.wezterm",
+    ]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let model = JarvisHUDModel()
@@ -1263,11 +1407,93 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
                 self.savedCollapsedOrigin = panel.frame.origin
             }
         }
+        model.onIslandNotify = { [weak self] note in
+            self?.showDynamicIslandToast(note, forceShow: false)
+        }
 
         resetToDefaultFrame(animated: false)
         panel.orderFrontRegardless()
         model.startPolling()
         registerHotKey()
+    }
+
+    private func showDynamicIslandToast(_ note: IslandNotification, forceShow: Bool) {
+        if !forceShow {
+            let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+            if terminalBundles.contains(frontBundle) {
+                return
+            }
+        }
+        guard let screen = NSScreen.main else { return }
+
+        islandDismissWork?.cancel()
+        islandPanel?.orderOut(nil)
+
+        let toastW: CGFloat = 360
+        let toastH: CGFloat = 54
+        let fullFrame = screen.frame
+        let x = fullFrame.midX - (toastW / 2.0)
+        let startY = fullFrame.maxY - 6.0
+        let endY = fullFrame.maxY - toastH - 12.0
+
+        let toastPanel = NSPanel(
+            contentRect: NSRect(x: x, y: startY, width: toastW, height: toastH),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        toastPanel.level = .statusBar
+        toastPanel.isOpaque = false
+        toastPanel.backgroundColor = .clear
+        toastPanel.hasShadow = false
+        toastPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        toastPanel.contentView = NSHostingView(
+            rootView: IslandToastView(note: note) { [weak self] in
+                self?.dismissDynamicIslandToast()
+                if let termApp = NSWorkspace.shared.runningApplications.first(where: {
+                    self?.terminalBundles.contains($0.bundleIdentifier ?? "") == true
+                }) {
+                    termApp.activate(options: [])
+                }
+            }
+        )
+        toastPanel.alphaValue = 0.0
+        toastPanel.orderFrontRegardless()
+        self.islandPanel = toastPanel
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.24
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            toastPanel.animator().setFrameOrigin(NSPoint(x: x, y: endY))
+            toastPanel.animator().alphaValue = 1.0
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.dismissDynamicIslandToast()
+        }
+        islandDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
+    }
+
+    private func dismissDynamicIslandToast() {
+        islandDismissWork?.cancel()
+        islandDismissWork = nil
+        guard let toastPanel = islandPanel, let screen = NSScreen.main else { return }
+        let hideY = screen.frame.maxY - 6.0
+        let x = toastPanel.frame.origin.x
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.20
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            toastPanel.animator().setFrameOrigin(NSPoint(x: x, y: hideY))
+            toastPanel.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                toastPanel.orderOut(nil)
+                if self?.islandPanel === toastPanel {
+                    self?.islandPanel = nil
+                }
+            }
+        })
     }
 
     private func defaultExpandedFrame() -> NSRect {
