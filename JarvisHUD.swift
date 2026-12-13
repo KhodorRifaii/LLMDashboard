@@ -29,14 +29,24 @@ struct ActiveAgent: Identifiable, Equatable {
     let elapsed: String
 }
 
+struct LiveJarvisInfo: Equatable {
+    var isWorking: Bool = false
+    var model: String = "auto"
+    var todayTokens: Int = 0
+    var todayCacheTokens: Int = 0
+    var lastTurnTime: String = ""
+}
+
 struct TaskRecord: Identifiable, Equatable {
     let id: String
     let timestamp: String
     let agent: String
     let model: String
+    let fullModel: String
     let status: String
     let durationSec: Double
     let tokens: Int
+    let taskTitle: String
 
     var formattedTokens: String {
         if tokens >= 1_000_000 {
@@ -48,36 +58,18 @@ struct TaskRecord: Identifiable, Equatable {
         }
     }
 
+    var exactTokens: String {
+        let nf = NumberFormatter()
+        nf.numberStyle = .decimal
+        return (nf.string(from: NSNumber(value: tokens)) ?? "\(tokens)") + " tok"
+    }
+
     var formattedDuration: String {
         let s = Int(durationSec.rounded())
         if s >= 60 {
             return "\(s / 60)m \(s % 60)s"
         }
         return "\(s)s"
-    }
-}
-
-struct AgentGroup: Identifiable, Equatable {
-    let id: String          // agent name
-    let agent: String
-    let tasks: [TaskRecord]
-    let totalTokens: Int
-    let totalDurationSec: Double
-    let latestTimestamp: String
-
-    var formattedTokens: String {
-        if totalTokens >= 1_000_000 {
-            return String(format: "%.2fM tok", Double(totalTokens) / 1_000_000.0)
-        } else if totalTokens >= 1_000 {
-            return String(format: "%.1fk tok", Double(totalTokens) / 1_000.0)
-        } else {
-            return "\(totalTokens) tok"
-        }
-    }
-
-    var formattedDuration: String {
-        let s = Int(totalDurationSec.rounded())
-        return s >= 60 ? "\(s / 60)m \(s % 60)s" : "\(s)s"
     }
 }
 
@@ -92,9 +84,10 @@ final class JarvisHUDModel: ObservableObject {
     @Published var switchMessage: String = ""
     @Published var selectedTab: String = "agy" // "claude" or "agy" — browsing never switches!
     @Published var showRecentDropdown: Bool = false
-    @Published var expandedAgents: Set<String> = []
+    @Published var expandedTaskIDs: Set<String> = []
 
     @Published var brain = BrainState()
+    @Published var liveJarvis = LiveJarvisInfo()
     @Published var quotas: [QuotaRow] = []
     @Published var activeAgents: [ActiveAgent] = []
     @Published var recentTasks: [TaskRecord] = []
@@ -110,31 +103,11 @@ final class JarvisHUDModel: ObservableObject {
     var onDragEnd: (() -> Void)?
     var dragStartMouse: NSPoint? = nil
 
-    var groupedRecentAgents: [AgentGroup] {
-        var order: [String] = []
-        var map: [String: [TaskRecord]] = [:]
-        for t in recentTasks {
-            if map[t.agent] == nil { order.append(t.agent) }
-            map[t.agent, default: []].append(t)
-        }
-        return order.map { name in
-            let list = map[name] ?? []
-            return AgentGroup(
-                id: name,
-                agent: name,
-                tasks: list,
-                totalTokens: list.reduce(0) { $0 + $1.tokens },
-                totalDurationSec: list.reduce(0) { $0 + $1.durationSec },
-                latestTimestamp: list.first?.timestamp ?? ""
-            )
-        }
-    }
-
-    func toggleAgentGroup(_ agent: String) {
-        if expandedAgents.contains(agent) {
-            expandedAgents.remove(agent)
+    func toggleTaskDetail(_ id: String) {
+        if expandedTaskIDs.contains(id) {
+            expandedTaskIDs.remove(id)
         } else {
-            expandedAgents.insert(agent)
+            expandedTaskIDs.insert(id)
         }
     }
 
@@ -195,25 +168,34 @@ final class JarvisHUDModel: ObservableObject {
         let homeDir = self.home
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let brainState = Self.loadBrainState(home: homeDir)
+            let liveJ = Self.loadLiveJarvisSession(home: homeDir)
             let running = Self.loadActiveAgents()
             let (tasks, dayTok, dayDur, dailyHist, byAgent) = Self.loadRecentTasks(home: homeDir)
+
+            let headlessJarvisTok = byAgent["Jarvis"] ?? 0
+            let totalJarvisTok = headlessJarvisTok + liveJ.todayTokens
+            let combinedTodayTok = dayTok + liveJ.todayTokens
+
+            var mergedByAgent = byAgent
+            mergedByAgent["Jarvis"] = totalJarvisTok
 
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.brain = brainState
+                self.liveJarvis = liveJ
                 if !self.initializedTab {
                     self.selectedTab = brainState.active
                     self.initializedTab = true
                 }
                 self.activeAgents = running
                 self.recentTasks = tasks
-                self.todayTokens = dayTok
-                self.jarvisTodayTokens = byAgent["Jarvis"] ?? 0
+                self.todayTokens = combinedTodayTok
+                self.jarvisTodayTokens = totalJarvisTok
                 self.todayDurationSec = dayDur
                 let tf = DateFormatter()
                 tf.dateFormat = "HH:mm:ss"
                 self.lastUpdated = tf.string(from: Date())
-                self.persistUsageMemory(dailyHistory: dailyHist, todayByAgent: byAgent, force: false)
+                self.persistUsageMemory(dailyHistory: dailyHist, todayByAgent: mergedByAgent, force: false)
             }
         }
     }
@@ -259,12 +241,19 @@ final class JarvisHUDModel: ObservableObject {
             [
                 "timestamp": t.timestamp,
                 "agent": t.agent,
-                "model": t.model,
+                "model": t.fullModel,
+                "task": t.taskTitle,
                 "status": t.status,
                 "duration_sec": t.durationSec,
                 "tokens": t.tokens,
             ]
         }
+        let jarvisLiveData: [String: Any] = [
+            "working": self.liveJarvis.isWorking,
+            "model": self.liveJarvis.model,
+            "today_tokens": self.jarvisTodayTokens,
+            "cache_read_tokens": self.liveJarvis.todayCacheTokens,
+        ]
         let dayTok = self.todayTokens
         let dayDur = self.todayDurationSec
 
@@ -290,6 +279,7 @@ final class JarvisHUDModel: ObservableObject {
             let payload: [String: Any] = [
                 "updated_at": ISO8601DateFormatter().string(from: now),
                 "active_brain": activeBrain,
+                "jarvis_live": jarvisLiveData,
                 "quotas": quotasData,
                 "active_agents": activeData,
                 "today": [
@@ -447,6 +437,81 @@ final class JarvisHUDModel: ObservableObject {
         return agents
     }
 
+    private nonisolated static func loadLiveJarvisSession(home: String) -> LiveJarvisInfo {
+        var info = LiveJarvisInfo()
+        let brainRoot = URL(fileURLWithPath: "\(home)/.gemini/antigravity-cli/brain")
+        let fm = FileManager.default
+        guard let dirs = try? fm.contentsOfDirectory(at: brainRoot, includingPropertiesForKeys: nil) else {
+            return info
+        }
+
+        // Find the most recently modified transcript.jsonl across active Antigravity sessions
+        var newestURL: URL?
+        var newestMod: Date = .distantPast
+        for dir in dirs {
+            let tURL = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+            if let attrs = try? fm.attributesOfItem(atPath: tURL.path),
+               let mod = attrs[.modificationDate] as? Date,
+               mod > newestMod {
+                newestMod = mod
+                newestURL = tURL
+            }
+        }
+
+        guard let transcriptURL = newestURL,
+              let content = try? String(contentsOf: transcriptURL, encoding: .utf8)
+        else {
+            return info
+        }
+
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        df.timeZone = TimeZone(identifier: "UTC")
+        let todayUTC = df.string(from: Date())
+
+        var totalTok = 0
+        var totalCache = 0
+        var lastModel = "auto"
+        var lastSource = ""
+        var lastType = ""
+        var lastHasToolCalls = false
+        var lastCreated = ""
+
+        for rawLine in content.split(separator: "\n") {
+            guard let data = String(rawLine).data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { continue }
+
+            let created = (obj["created_at"] as? String) ?? ""
+            let source = (obj["source"] as? String) ?? ""
+            let type = (obj["type"] as? String) ?? ""
+            if let m = obj["model"] as? String, !m.isEmpty {
+                lastModel = m
+            }
+            lastSource = source
+            lastType = type
+            lastHasToolCalls = (obj["tool_calls"] != nil)
+            lastCreated = created
+
+            if created.hasPrefix(todayUTC) {
+                let inp = (obj["input_tokens"] as? Int) ?? 0
+                let out = (obj["output_tokens"] as? Int) ?? 0
+                let cache = (obj["cache_read_tokens"] as? Int) ?? 0
+                totalTok += (inp + out)
+                totalCache += cache
+            }
+        }
+
+        let ageSec = Date().timeIntervalSince(newestMod)
+        let pendingTurn = (lastSource == "USER_EXPLICIT" || lastType == "USER_INPUT" || lastType == "TOOL_RESPONSE" || lastHasToolCalls)
+        info.isWorking = (pendingTurn && ageSec < 180.0) || (ageSec < 4.0)
+        info.model = shortenModel(lastModel)
+        info.todayTokens = totalTok
+        info.todayCacheTokens = totalCache
+        info.lastTurnTime = lastCreated
+        return info
+    }
+
     private nonisolated static func loadRecentTasks(home: String) -> ([TaskRecord], Int, Double, [String: [String: Any]], [String: Int]) {
         let logPath = "\(home)/Library/Logs/jarvis-agy.log"
         guard let content = try? String(contentsOfFile: logPath, encoding: .utf8) else {
@@ -469,7 +534,20 @@ final class JarvisHUDModel: ObservableObject {
         for (idx, raw) in lines.enumerated() {
             let line = String(raw)
             guard line.contains(" agent="), line.contains(" tokens=") else { continue }
-            let parts = line.split(separator: " ").map(String.init)
+
+            // Extract optional quoted task="..." suffix before whitespace splitting
+            var taskTitle = "Headless agent run"
+            var parseLine = line
+            if let range = line.range(of: " task=\"") {
+                let after = line[range.upperBound...]
+                if let endQuote = after.lastIndex(of: "\"") {
+                    let extracted = String(after[..<endQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !extracted.isEmpty { taskTitle = extracted }
+                }
+                parseLine = String(line[..<range.lowerBound])
+            }
+
+            let parts = parseLine.split(separator: " ").map(String.init)
             guard parts.count >= 6 else { continue }
             let dateStr = parts[0]
             let timeStr = String(parts[1].prefix(5))
@@ -482,7 +560,7 @@ final class JarvisHUDModel: ObservableObject {
                 }
             }
             let agent = map["agent"] ?? "unknown"
-            let model = map["model"] ?? "?"
+            let fullModel = map["model"] ?? "?"
             let status = map["status"] ?? "?"
             let durStr = (map["dur"] ?? "0s").replacingOccurrences(of: "s", with: "")
             let dur = Double(durStr) ?? 0.0
@@ -503,10 +581,12 @@ final class JarvisHUDModel: ObservableObject {
                     id: "\(idx)-\(dateStr)-\(timeStr)-\(agent)",
                     timestamp: dateStr == todayPrefix ? timeStr : "\(String(dateStr.suffix(5))) \(timeStr)",
                     agent: agent.capitalized,
-                    model: shortenModel(model),
+                    model: shortenModel(fullModel),
+                    fullModel: fullModel,
                     status: status,
                     durationSec: dur,
-                    tokens: tok
+                    tokens: tok,
+                    taskTitle: taskTitle
                 )
             )
         }
@@ -520,7 +600,7 @@ final class JarvisHUDModel: ObservableObject {
             ]
         }
 
-        return (Array(records.suffix(20).reversed()), todayTok, todayDur, dailyHistory, todayByAgent)
+        return (Array(records.suffix(25).reversed()), todayTok, todayDur, dailyHistory, todayByAgent)
     }
 
     private nonisolated static func shortenModel(_ m: String) -> String {
@@ -895,54 +975,73 @@ struct JarvisHUDView: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(accent.opacity(0.28), lineWidth: 1))
             }
 
-            // 3. Active Agents Right Now
+            // 3. Active Agents Right Now (including live Jarvis working state!)
             VStack(alignment: .leading, spacing: 6) {
+                let liveCount = model.activeAgents.count + (model.liveJarvis.isWorking ? 1 : 0)
                 HStack {
                     Text("AGENTS WORKING NOW")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundColor(.white.opacity(0.45))
                     Spacer()
-                    Text("\(model.activeAgents.count) active")
+                    Text("\(liveCount) active")
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(model.activeAgents.isEmpty ? .white.opacity(0.35) : Color(red: 0.25, green: 0.85, blue: 0.48))
+                        .foregroundColor(liveCount == 0 ? .white.opacity(0.35) : Color(red: 0.25, green: 0.85, blue: 0.48))
                 }
 
-                if model.activeAgents.isEmpty {
+                // Always show Jarvis live status row
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(model.liveJarvis.isWorking ? Color(red: 0.25, green: 0.85, blue: 0.48) : Color.white.opacity(0.28))
+                        .frame(width: 7, height: 7)
+                    Text("Jarvis")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text(model.liveJarvis.isWorking ? "working" : "idle")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundColor(model.liveJarvis.isWorking ? Color(red: 0.25, green: 0.85, blue: 0.48) : .white.opacity(0.45))
+                    Text(model.liveJarvis.model)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.48))
+                        .lineLimit(1)
+                    Spacer()
+                    let jStr = model.jarvisTodayTokens >= 1000
+                        ? String(format: "%.1fk tok", Double(model.jarvisTodayTokens) / 1000.0)
+                        : "\(model.jarvisTodayTokens) tok"
+                    Text(jStr)
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color(red: 0.34, green: 0.78, blue: 1.0))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(model.liveJarvis.isWorking ? Color(red: 0.25, green: 0.85, blue: 0.48).opacity(0.12) : Color.white.opacity(0.04))
+                )
+
+                ForEach(model.activeAgents) { a in
                     HStack(spacing: 8) {
                         Circle()
                             .fill(Color(red: 0.25, green: 0.85, blue: 0.48))
                             .frame(width: 7, height: 7)
-                        Text("Jarvis listening · no subagents running")
-                            .font(.system(size: 11.5))
+                        Text(a.name)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text(a.model)
+                            .font(.system(size: 10.5, design: .monospaced))
                             .foregroundColor(.white.opacity(0.55))
+                            .lineLimit(1)
+                        Spacer()
+                        Text(a.elapsed)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(Color(red: 0.34, green: 0.78, blue: 1.0))
                     }
-                    .padding(.vertical, 4)
-                } else {
-                    ForEach(model.activeAgents) { a in
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(Color(red: 0.25, green: 0.85, blue: 0.48))
-                                .frame(width: 7, height: 7)
-                            Text(a.name)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.white)
-                            Text(a.model)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.55))
-                                .lineLimit(1)
-                            Spacer()
-                            Text(a.elapsed)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundColor(Color(red: 0.34, green: 0.78, blue: 1.0))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(Color(red: 0.25, green: 0.85, blue: 0.48).opacity(0.10)))
-                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(red: 0.25, green: 0.85, blue: 0.48).opacity(0.10)))
                 }
             }
 
-            // 4. Recent Agents Dropdown (compact button -> expands into per-agent dropdowns)
+            // 4. Recent Tasks Dropdown — each task shown individually with click-to-inspect details!
             VStack(alignment: .leading, spacing: 6) {
                 Button(action: {
                     withAnimation(.easeInOut(duration: 0.16)) {
@@ -953,7 +1052,7 @@ struct JarvisHUDView: View {
                         Image(systemName: model.showRecentDropdown ? "chevron.down" : "chevron.right")
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundColor(.white.opacity(0.55))
-                        Text("RECENT AGENTS (\(model.groupedRecentAgents.count))")
+                        Text("RECENT TASKS (\(model.recentTasks.count))")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundColor(.white.opacity(0.65))
                         Spacer()
@@ -972,40 +1071,38 @@ struct JarvisHUDView: View {
                 if model.showRecentDropdown {
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(spacing: 6) {
-                            if model.groupedRecentAgents.isEmpty {
+                            if model.recentTasks.isEmpty {
                                 Text("No logged agent tasks yet.")
                                     .font(.system(size: 11.5))
                                     .foregroundColor(.white.opacity(0.4))
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.vertical, 6)
                             } else {
-                                ForEach(model.groupedRecentAgents) { group in
-                                    let isOpen = model.expandedAgents.contains(group.agent)
-                                    VStack(alignment: .leading, spacing: 4) {
+                                ForEach(model.recentTasks) { t in
+                                    let isOpen = model.expandedTaskIDs.contains(t.id)
+                                    VStack(alignment: .leading, spacing: 5) {
                                         Button(action: {
                                             withAnimation(.easeInOut(duration: 0.15)) {
-                                                model.toggleAgentGroup(group.agent)
+                                                model.toggleTaskDetail(t.id)
                                             }
                                         }) {
                                             HStack(spacing: 7) {
                                                 Image(systemName: isOpen ? "chevron.down" : "chevron.right")
-                                                    .font(.system(size: 9, weight: .semibold))
-                                                    .foregroundColor(.white.opacity(0.45))
-                                                Text(group.agent)
+                                                    .font(.system(size: 8.5, weight: .semibold))
+                                                    .foregroundColor(.white.opacity(0.42))
+                                                Image(systemName: t.status == "SUCCESS" ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundColor(t.status == "SUCCESS" ? Color(red: 0.25, green: 0.85, blue: 0.48) : Color(red: 1.0, green: 0.40, blue: 0.38))
+                                                Text(t.agent)
                                                     .font(.system(size: 12, weight: .semibold))
                                                     .foregroundColor(.white)
-                                                Text("\(group.tasks.count)×")
-                                                    .font(.system(size: 10, design: .monospaced))
-                                                    .foregroundColor(.white.opacity(0.48))
+                                                Text(t.timestamp)
+                                                    .font(.system(size: 9.5, design: .monospaced))
+                                                    .foregroundColor(.white.opacity(0.38))
                                                 Spacer()
-                                                VStack(alignment: .trailing, spacing: 1) {
-                                                    Text(group.formattedTokens)
-                                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                                        .foregroundColor(.white.opacity(0.88))
-                                                    Text("\(group.formattedDuration) · \(group.latestTimestamp)")
-                                                        .font(.system(size: 9.5, design: .monospaced))
-                                                        .foregroundColor(.white.opacity(0.42))
-                                                }
+                                                Text(t.formattedTokens)
+                                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                                    .foregroundColor(.white.opacity(0.88))
                                             }
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 7)
@@ -1014,30 +1111,26 @@ struct JarvisHUDView: View {
                                         .buttonStyle(.plain)
 
                                         if isOpen {
-                                            VStack(spacing: 4) {
-                                                ForEach(group.tasks) { t in
-                                                    HStack(spacing: 7) {
-                                                        Image(systemName: t.status == "SUCCESS" ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                                            .font(.system(size: 10))
-                                                            .foregroundColor(t.status == "SUCCESS" ? Color(red: 0.25, green: 0.85, blue: 0.48) : Color(red: 1.0, green: 0.40, blue: 0.38))
-                                                        Text(t.model)
-                                                            .font(.system(size: 10, design: .monospaced))
-                                                            .foregroundColor(.white.opacity(0.65))
-                                                            .lineLimit(1)
-                                                        Text(t.timestamp)
-                                                            .font(.system(size: 9.5, design: .monospaced))
-                                                            .foregroundColor(.white.opacity(0.38))
-                                                        Spacer()
-                                                        Text("\(t.formattedTokens) · \(t.formattedDuration)")
-                                                            .font(.system(size: 10, design: .monospaced))
-                                                            .foregroundColor(.white.opacity(0.75))
-                                                    }
-                                                    .padding(.horizontal, 10)
-                                                    .padding(.vertical, 5)
-                                                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.03)))
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text(t.taskTitle)
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundColor(.white.opacity(0.88))
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                                HStack(spacing: 8) {
+                                                    Text("Model: \(t.fullModel)")
+                                                        .font(.system(size: 9.5, design: .monospaced))
+                                                        .foregroundColor(.white.opacity(0.55))
+                                                    Spacer()
+                                                    Text("\(t.exactTokens) · \(t.formattedDuration)")
+                                                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                                        .foregroundColor(Color(red: 0.34, green: 0.78, blue: 1.0))
                                                 }
                                             }
-                                            .padding(.leading, 12)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 7)
+                                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.03)))
+                                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.06), lineWidth: 1))
+                                            .padding(.leading, 10)
                                         }
                                     }
                                 }
