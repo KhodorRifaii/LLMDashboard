@@ -1,0 +1,862 @@
+import AppKit
+import Carbon
+import SwiftUI
+
+// MARK: - Models
+
+struct BrainState: Equatable {
+    var active: String = "agy"
+    var reason: String = ""
+    var switchedAt: String = ""
+    var claudeRunning: Bool = false
+    var agyRunning: Bool = false
+    var telegramRunning: Bool = false
+}
+
+struct QuotaRow: Identifiable, Equatable {
+    let id = UUID()
+    let label: String
+    let pct: Int?       // 0..100, nil if disabled/unknown
+    let detail: String  // e.g. "98% · resets 13:11"
+    let tint: Color
+}
+
+struct ActiveAgent: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let role: String
+    let model: String
+    let elapsed: String
+}
+
+struct TaskRecord: Identifiable, Equatable {
+    let id: String
+    let timestamp: String
+    let agent: String
+    let model: String
+    let status: String
+    let durationSec: Double
+    let tokens: Int
+
+    var formattedTokens: String {
+        if tokens >= 1_000_000 {
+            return String(format: "%.2fM tok", Double(tokens) / 1_000_000.0)
+        } else if tokens >= 1_000 {
+            return String(format: "%.1fk tok", Double(tokens) / 1_000.0)
+        } else {
+            return "\(tokens) tok"
+        }
+    }
+
+    var formattedDuration: String {
+        let s = Int(durationSec.rounded())
+        if s >= 60 {
+            return "\(s / 60)m \(s % 60)s"
+        }
+        return "\(s)s"
+    }
+}
+
+// MARK: - Data Store
+
+@MainActor
+final class JarvisHUDModel: ObservableObject {
+    @Published var isExpanded: Bool = true
+    @Published var isPinned: Bool = false
+    @Published var isSwitching: Bool = false
+    @Published var isRefreshingQuota: Bool = false
+    @Published var switchMessage: String = ""
+
+    @Published var brain = BrainState()
+    @Published var quotas: [QuotaRow] = []
+    @Published var activeAgents: [ActiveAgent] = []
+    @Published var recentTasks: [TaskRecord] = []
+    @Published var todayTokens: Int = 0
+    @Published var todayDurationSec: Double = 0
+    @Published var lastUpdated: String = ""
+
+    var onExpandChange: ((Bool) -> Void)?
+
+    private var fastTimer: Timer?
+    private var quotaTimer: Timer?
+    private let home = NSHomeDirectory()
+
+    func startPolling() {
+        refreshFast()
+        refreshQuota()
+
+        fastTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshFast()
+            }
+        }
+        quotaTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshQuota()
+            }
+        }
+    }
+
+    func setExpanded(_ expanded: Bool) {
+        guard isExpanded != expanded else { return }
+        isExpanded = expanded
+        onExpandChange?(expanded)
+        if expanded {
+            refreshFast()
+            refreshQuota()
+        }
+    }
+
+    func toggleExpanded() {
+        setExpanded(!isExpanded)
+    }
+
+    func refreshAll() {
+        refreshFast()
+        refreshQuota()
+    }
+
+    func refreshFast() {
+        let homeDir = self.home
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let brainState = Self.loadBrainState(home: homeDir)
+            let running = Self.loadActiveAgents()
+            let (tasks, dayTok, dayDur) = Self.loadRecentTasks(home: homeDir)
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.brain = brainState
+                self.activeAgents = running
+                self.recentTasks = tasks
+                self.todayTokens = dayTok
+                self.todayDurationSec = dayDur
+                let tf = DateFormatter()
+                tf.dateFormat = "HH:mm:ss"
+                self.lastUpdated = tf.string(from: Date())
+            }
+        }
+    }
+
+    func refreshQuota() {
+        guard !isRefreshingQuota else { return }
+        isRefreshingQuota = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let rows = Self.fetchAgyQuota()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isRefreshingQuota = false
+                if !rows.isEmpty {
+                    self.quotas = rows
+                }
+            }
+        }
+    }
+
+    func switchBrain(to target: String) {
+        guard !isSwitching, target != brain.active else { return }
+        isSwitching = true
+        switchMessage = "Switching to \(target == "agy" ? "Antigravity" : "Claude")…"
+        let script = "\(home)/.jarvis-launch/jarvis-brain.sh"
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (rc, _) = Self.runShell("/bin/bash", args: [script, "switch", target, "--reason", "hud"])
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isSwitching = false
+                self.switchMessage = (rc == 0)
+                    ? "Switched to \(target == "agy" ? "Antigravity" : "Claude") ✓"
+                    : "Switch failed (rc=\(rc))"
+                self.refreshFast()
+                self.refreshQuota()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                    self?.switchMessage = ""
+                }
+            }
+        }
+    }
+
+    // MARK: - Data Loaders (nonisolated)
+
+    private nonisolated static func loadBrainState(home: String) -> BrainState {
+        var st = BrainState()
+        let path = "\(home)/.jarvis-launch/brain-state.json"
+        if let data = FileManager.default.contents(atPath: path),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            st.active = (obj["active"] as? String) ?? "claude"
+            st.reason = (obj["reason"] as? String) ?? ""
+            if let ts = obj["switched_at"] as? String {
+                // Keep short date/time "MM-DD HH:MM"
+                st.switchedAt = String(ts.prefix(16)).replacingOccurrences(of: "T", with: " ")
+            }
+        }
+
+        let (_, psOut) = runShell("/bin/ps", args: ["-eo", "args="])
+        st.claudeRunning = psOut.contains("plugin:telegram@claude-plugins-official")
+        st.agyRunning = psOut.contains("jarvis-agy")
+        st.telegramRunning = psOut.contains("jarvis-agy-telegram.py") || st.claudeRunning
+        return st
+    }
+
+    private nonisolated static func loadActiveAgents() -> [ActiveAgent] {
+        let (_, psOut) = runShell("/bin/ps", args: ["-eo", "pid=,etime=,args="])
+        var agents: [ActiveAgent] = []
+        let knownNames = ["youssef", "ibrahim", "rami", "ali", "mazen", "hadi", "ultron", "karine", "job-hunter", "manal"]
+
+        for rawLine in psOut.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.contains("agy-brain.sh run ") || line.contains("claude-brain.sh run ") {
+                let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
+                guard parts.count == 3 else { continue }
+                let pid = parts[0]
+                let etime = parts[1]
+                let cmd = parts[2]
+                let tokens = cmd.split(separator: " ").map(String.init)
+                var agentName = "agent"
+                var modelName = "auto"
+                if let runIdx = tokens.firstIndex(of: "run"), runIdx + 1 < tokens.count {
+                    agentName = tokens[runIdx + 1]
+                }
+                if let mIdx = tokens.firstIndex(of: "--model"), mIdx + 1 < tokens.count {
+                    modelName = tokens[mIdx + 1]
+                }
+                agents.append(
+                    ActiveAgent(
+                        id: "proc-\(pid)",
+                        name: agentName.capitalized,
+                        role: cmd.contains("claude-brain.sh") ? "Claude subagent" : "AGY subagent",
+                        model: modelName,
+                        elapsed: etime
+                    )
+                )
+            } else {
+                for name in knownNames {
+                    if line.contains("jarvis-\(name)") && !line.contains("JarvisHUD") {
+                        let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
+                        if parts.count >= 2 {
+                            agents.append(
+                                ActiveAgent(
+                                    id: "aux-\(parts[0])",
+                                    name: name.capitalized,
+                                    role: "Background worker",
+                                    model: "local",
+                                    elapsed: parts[1]
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return agents
+    }
+
+    private nonisolated static func loadRecentTasks(home: String) -> ([TaskRecord], Int, Double) {
+        let logPath = "\(home)/Library/Logs/jarvis-agy.log"
+        guard let content = try? String(contentsOfFile: logPath, encoding: .utf8) else {
+            return ([], 0, 0)
+        }
+
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        let todayPrefix = df.string(from: Date())
+
+        var records: [TaskRecord] = []
+        var todayTok = 0
+        var todayDur = 0.0
+
+        // Format: 2026-12-13 14:23:20 agent=youssef model=gemini-4-neon-high status=ERROR dur=413.3s tokens=216580
+        let lines = content.split(separator: "\n")
+        for (idx, raw) in lines.enumerated() {
+            let line = String(raw)
+            guard line.contains(" agent="), line.contains(" tokens=") else { continue }
+            let parts = line.split(separator: " ").map(String.init)
+            guard parts.count >= 6 else { continue }
+            let dateStr = parts[0]
+            let timeStr = String(parts[1].prefix(5)) // HH:MM
+
+            var map: [String: String] = [:]
+            for token in parts.dropFirst(2) {
+                let kv = token.split(separator: "=", maxSplits: 1).map(String.init)
+                if kv.count == 2 {
+                    map[kv[0]] = kv[1]
+                }
+            }
+            let agent = map["agent"] ?? "unknown"
+            let model = map["model"] ?? "?"
+            let status = map["status"] ?? "?"
+            let durStr = (map["dur"] ?? "0s").replacingOccurrences(of: "s", with: "")
+            let dur = Double(durStr) ?? 0.0
+            let tok = Int(map["tokens"] ?? "0") ?? 0
+
+            if dateStr == todayPrefix {
+                todayTok += tok
+                todayDur += dur
+            }
+
+            records.append(
+                TaskRecord(
+                    id: "\(idx)-\(dateStr)-\(timeStr)-\(agent)",
+                    timestamp: dateStr == todayPrefix ? timeStr : "\(String(dateStr.suffix(5))) \(timeStr)",
+                    agent: agent.capitalized,
+                    model: shortenModel(model),
+                    status: status,
+                    durationSec: dur,
+                    tokens: tok
+                )
+            )
+        }
+
+        return (Array(records.suffix(18).reversed()), todayTok, todayDur)
+    }
+
+    private nonisolated static func shortenModel(_ m: String) -> String {
+        m.replacingOccurrences(of: "gemini-4-", with: "g4-")
+            .replacingOccurrences(of: "claude-", with: "cld-")
+    }
+
+    private nonisolated static func fetchAgyQuota() -> [QuotaRow] {
+        let (_, out) = runShell("/opt/homebrew/bin/agy", args: ["usage"])
+        guard !out.isEmpty else { return [] }
+
+        var rows: [QuotaRow] = []
+        for raw in out.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.contains("Gemini Models") && line.contains("Five Hour") {
+                let pct = extractPct(line)
+                rows.append(
+                    QuotaRow(
+                        label: "Gemini · 5-Hour",
+                        pct: pct,
+                        detail: pct != nil ? "\(pct!)% left" : "—",
+                        tint: Color(red: 0.34, green: 0.78, blue: 1.0)
+                    )
+                )
+            } else if line.contains("Gemini Models") && line.contains("Weekly") {
+                let pct = extractPct(line)
+                rows.append(
+                    QuotaRow(
+                        label: "Gemini · Weekly",
+                        pct: pct,
+                        detail: pct != nil ? "\(pct!)% left" : "—",
+                        tint: Color(red: 0.36, green: 0.56, blue: 1.0)
+                    )
+                )
+            } else if line.contains("Claude and GPT") && line.contains("Weekly") {
+                let pct = extractPct(line)
+                rows.append(
+                    QuotaRow(
+                        label: "Claude / GPT · Weekly",
+                        pct: pct,
+                        detail: pct != nil ? "\(pct!)% left" : "0% (limit)",
+                        tint: Color(red: 0.68, green: 0.48, blue: 1.0)
+                    )
+                )
+            }
+        }
+        return rows
+    }
+
+    private nonisolated static func extractPct(_ line: String) -> Int? {
+        for part in line.split(whereSeparator: { $0.isWhitespace }) {
+            if part.hasSuffix("%"), let val = Int(part.dropLast()) {
+                return max(0, min(100, val))
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func runShell(_ path: String, args: [String]) -> (Int32, String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+        p.environment = env
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        } catch {
+            return (-1, "")
+        }
+    }
+}
+
+// MARK: - Views
+
+struct JarvisHUDView: View {
+    @ObservedObject var model: JarvisHUDModel
+    let onQuit: () -> Void
+
+    var body: some View {
+        if model.isExpanded {
+            expandedDrawer
+        } else {
+            collapsedTab
+        }
+    }
+
+    // Razor-slim glowing side-edge tab tucked flush against right edge of MacBook screen
+    private var collapsedTab: some View {
+        Button(action: { model.setExpanded(true) }) {
+            VStack(spacing: 6) {
+                Circle()
+                    .fill(
+                        !model.activeAgents.isEmpty
+                            ? Color(red: 0.25, green: 0.85, blue: 0.48)
+                            : (model.brain.active == "agy"
+                                ? Color(red: 0.35, green: 0.68, blue: 1.0)
+                                : Color(red: 0.68, green: 0.48, blue: 1.0))
+                    )
+                    .frame(width: 6, height: 6)
+                Image(systemName: "sparkles")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.85))
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundColor(.white.opacity(0.5))
+            }
+            .frame(width: 22, height: 84)
+            .background(
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 12,
+                    bottomLeadingRadius: 12,
+                    bottomTrailingRadius: 0,
+                    topTrailingRadius: 0
+                )
+                .fill(Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.92))
+            )
+            .overlay(
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 12,
+                    bottomLeadingRadius: 12,
+                    bottomTrailingRadius: 0,
+                    topTrailingRadius: 0
+                )
+                .stroke(Color.white.opacity(0.18), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .help("Open Jarvis HUD (Cmd+Shift+J)")
+    }
+
+    // Full frosted dark-glass side-edge HUD drawer
+    private var expandedDrawer: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Top bar
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(Color(red: 0.38, green: 0.72, blue: 1.0))
+                Text("Jarvis HUD")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.white)
+
+                // Live Telegram / Brain status dot
+                Circle()
+                    .fill(model.brain.telegramRunning ? Color(red: 0.25, green: 0.85, blue: 0.48) : Color.orange)
+                    .frame(width: 7, height: 7)
+                    .help(model.brain.telegramRunning ? "Jarvis + Telegram online" : "Telegram offline")
+
+                Spacer()
+
+                Button(action: { model.refreshAll() }) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.white.opacity(0.65))
+                }
+                .buttonStyle(.plain)
+                .help("Refresh quotas & agents")
+
+                Button(action: { model.setExpanded(false) }) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.65))
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(Color.white.opacity(0.08)))
+                }
+                .buttonStyle(.plain)
+                .help("Slide back to edge (Cmd+Shift+J)")
+            }
+
+            // 1. Brain / LLM Switcher
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text("ACTIVE BRAIN")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white.opacity(0.45))
+                    Spacer()
+                    if !model.switchMessage.isEmpty {
+                        Text(model.switchMessage)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(Color(red: 0.38, green: 0.82, blue: 1.0))
+                    } else if !model.brain.reason.isEmpty {
+                        Text(model.brain.reason)
+                            .font(.system(size: 10))
+                            .foregroundColor(.white.opacity(0.38))
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    brainButton(
+                        title: "Claude",
+                        subtitle: model.brain.claudeRunning ? "running" : "standby",
+                        active: model.brain.active == "claude",
+                        accent: Color(red: 0.68, green: 0.48, blue: 1.0)
+                    ) {
+                        model.switchBrain(to: "claude")
+                    }
+
+                    brainButton(
+                        title: "Antigravity",
+                        subtitle: model.brain.agyRunning ? "running" : "standby",
+                        active: model.brain.active == "agy",
+                        accent: Color(red: 0.34, green: 0.68, blue: 1.0)
+                    ) {
+                        model.switchBrain(to: "agy")
+                    }
+                }
+            }
+
+            // 2. LLM Usage & Quotas
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("LLM USAGE & QUOTA")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white.opacity(0.45))
+                    Spacer()
+                    if model.isRefreshingQuota {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.7)
+                    }
+                }
+
+                if model.quotas.isEmpty {
+                    Text("Fetching quota from Antigravity…")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.white.opacity(0.45))
+                } else {
+                    ForEach(model.quotas) { q in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(q.label)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.88))
+                                Spacer()
+                                Text(q.detail)
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(q.tint)
+                            }
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.08))
+                                    Capsule()
+                                        .fill(q.tint)
+                                        .frame(width: geo.size.width * CGFloat(q.pct ?? 0) / 100.0)
+                                }
+                            }
+                            .frame(height: 5)
+                        }
+                    }
+                }
+            }
+            .padding(11)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.04)))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.07), lineWidth: 1))
+
+            // 3. Active Agents Right Now
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("AGENTS WORKING NOW")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white.opacity(0.45))
+                    Spacer()
+                    Text("\(model.activeAgents.count) active")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(model.activeAgents.isEmpty ? .white.opacity(0.35) : Color(red: 0.25, green: 0.85, blue: 0.48))
+                }
+
+                if model.activeAgents.isEmpty {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(Color(red: 0.25, green: 0.85, blue: 0.48))
+                            .frame(width: 7, height: 7)
+                        Text("Jarvis listening · no subagents running")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    ForEach(model.activeAgents) { a in
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(Color(red: 0.25, green: 0.85, blue: 0.48))
+                                .frame(width: 7, height: 7)
+                            Text(a.name)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white)
+                            Text(a.model)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.55))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(a.elapsed)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(Color(red: 0.34, green: 0.78, blue: 1.0))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color(red: 0.25, green: 0.85, blue: 0.48).opacity(0.10)))
+                    }
+                }
+            }
+
+            // 4. Recent Tasks (Tokens & Duration)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("RECENT AGENT TASKS")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white.opacity(0.45))
+                    Spacer()
+                    let dayK = String(format: "%.1fk", Double(model.todayTokens) / 1000.0)
+                    Text("Today: \(dayK) tok")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.55))
+                }
+
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 6) {
+                        if model.recentTasks.isEmpty {
+                            Text("No logged agent tasks yet.")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.white.opacity(0.4))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 8)
+                        } else {
+                            ForEach(model.recentTasks) { t in
+                                HStack(spacing: 8) {
+                                    Image(systemName: t.status == "SUCCESS" ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(t.status == "SUCCESS" ? Color(red: 0.25, green: 0.85, blue: 0.48) : Color(red: 1.0, green: 0.40, blue: 0.38))
+
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        HStack(spacing: 5) {
+                                            Text(t.agent)
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundColor(.white)
+                                            Text(t.model)
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundColor(.white.opacity(0.48))
+                                                .lineLimit(1)
+                                        }
+                                        Text(t.timestamp)
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundColor(.white.opacity(0.35))
+                                    }
+
+                                    Spacer()
+
+                                    VStack(alignment: .trailing, spacing: 1) {
+                                        Text(t.formattedTokens)
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                            .foregroundColor(.white.opacity(0.88))
+                                        Text(t.formattedDuration)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(.white.opacity(0.45))
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.04)))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Footer
+            HStack {
+                Text(model.lastUpdated.isEmpty ? "⌘⇧J toggle" : "⌘⇧J · \(model.lastUpdated)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.35))
+                Spacer()
+                Button("Quit HUD", action: onQuit)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.white.opacity(0.38))
+            }
+        }
+        .padding(16)
+        .frame(width: 344, height: 560)
+        .background(
+            UnevenRoundedRectangle(
+                topLeadingRadius: 20,
+                bottomLeadingRadius: 20,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 0
+            )
+            .fill(Color(red: 0.06, green: 0.08, blue: 0.11).opacity(0.94))
+        )
+        .overlay(
+            UnevenRoundedRectangle(
+                topLeadingRadius: 20,
+                bottomLeadingRadius: 20,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 0
+            )
+            .stroke(Color.white.opacity(0.15), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.55), radius: 22, x: -6, y: 0)
+    }
+
+    private func brainButton(
+        title: String,
+        subtitle: String,
+        active: Bool,
+        accent: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(active ? accent : Color.white.opacity(0.22))
+                        .frame(width: 7, height: 7)
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(active ? .white : .white.opacity(0.65))
+                }
+                Text(subtitle)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(active ? accent.opacity(0.9) : .white.opacity(0.35))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(active ? accent.opacity(0.16) : Color.white.opacity(0.04))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(active ? accent.opacity(0.65) : Color.white.opacity(0.08), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(model.isSwitching)
+    }
+}
+
+// MARK: - Window & App Delegate
+
+final class EdgeDrawerPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class HUDAppDelegate: NSObject, NSApplicationDelegate {
+    private var panel: EdgeDrawerPanel?
+    private var model: JarvisHUDModel?
+    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyHandlerRef: EventHandlerRef?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let model = JarvisHUDModel()
+        self.model = model
+
+        let panel = EdgeDrawerPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 344, height: 560),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let view = JarvisHUDView(model: model) {
+            NSApp.terminate(nil)
+        }
+        panel.contentView = NSHostingView(rootView: view)
+        self.panel = panel
+
+        model.onExpandChange = { [weak self] expanded in
+            self?.positionPanel(expanded: expanded, animated: true)
+        }
+
+        positionPanel(expanded: true, animated: false)
+        panel.orderFrontRegardless()
+        model.startPolling()
+        registerHotKey()
+    }
+
+    private func positionPanel(expanded: Bool, animated: Bool) {
+        guard let panel, let screen = NSScreen.main else { return }
+        let vf = screen.visibleFrame
+        let w: CGFloat = expanded ? 344 : 22
+        let h: CGFloat = expanded ? 560 : 84
+        let x = vf.maxX - w
+        let y = vf.midY - (h / 2.0)
+        let target = NSRect(x: x, y: y, width: w, height: h)
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.20
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                panel.animator().setFrame(target, display: true)
+            }
+        } else {
+            panel.setFrame(target, display: true)
+        }
+    }
+
+    private func registerHotKey() {
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, _, userData in
+                guard let userData else { return noErr }
+                let delegate = Unmanaged<HUDAppDelegate>.fromOpaque(userData).takeUnretainedValue()
+                DispatchQueue.main.async {
+                    delegate.model?.toggleExpanded()
+                }
+                return noErr
+            },
+            1,
+            &eventType,
+            selfPtr,
+            &hotKeyHandlerRef
+        )
+
+        // Cmd+Shift+J (kVK_ANSI_J = 38)
+        let hotKeyID = EventHotKeyID(signature: OSType(0x4A485544), id: 1) // 'JHUD'
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_J),
+            UInt32(cmdKey | shiftKey),
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef
+        )
+    }
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let delegate = HUDAppDelegate()
+    app.delegate = delegate
+    app.run()
+}
