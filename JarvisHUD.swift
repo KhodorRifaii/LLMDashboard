@@ -1648,6 +1648,9 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         toastPanel.orderFrontRegardless()
         self.islandPanel = toastPanel
 
+        // Subtle native macOS chime (Glass for done, Basso for error)
+        NSSound(named: NSSound.Name(note.isError ? "Basso" : "Glass"))?.play()
+
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.28
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
