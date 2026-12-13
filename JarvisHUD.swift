@@ -57,6 +57,30 @@ struct TaskRecord: Identifiable, Equatable {
     }
 }
 
+struct AgentGroup: Identifiable, Equatable {
+    let id: String          // agent name
+    let agent: String
+    let tasks: [TaskRecord]
+    let totalTokens: Int
+    let totalDurationSec: Double
+    let latestTimestamp: String
+
+    var formattedTokens: String {
+        if totalTokens >= 1_000_000 {
+            return String(format: "%.2fM tok", Double(totalTokens) / 1_000_000.0)
+        } else if totalTokens >= 1_000 {
+            return String(format: "%.1fk tok", Double(totalTokens) / 1_000.0)
+        } else {
+            return "\(totalTokens) tok"
+        }
+    }
+
+    var formattedDuration: String {
+        let s = Int(totalDurationSec.rounded())
+        return s >= 60 ? "\(s / 60)m \(s % 60)s" : "\(s)s"
+    }
+}
+
 // MARK: - Data Store
 
 @MainActor
@@ -67,6 +91,8 @@ final class JarvisHUDModel: ObservableObject {
     @Published var isRefreshingQuota: Bool = false
     @Published var switchMessage: String = ""
     @Published var selectedTab: String = "agy" // "claude" or "agy" — browsing never switches!
+    @Published var showRecentDropdown: Bool = false
+    @Published var expandedAgents: Set<String> = []
 
     @Published var brain = BrainState()
     @Published var quotas: [QuotaRow] = []
@@ -77,6 +103,35 @@ final class JarvisHUDModel: ObservableObject {
     @Published var lastUpdated: String = ""
 
     var onExpandChange: ((Bool) -> Void)?
+    var onResetPositionAndSize: (() -> Void)?
+
+    var groupedRecentAgents: [AgentGroup] {
+        var order: [String] = []
+        var map: [String: [TaskRecord]] = [:]
+        for t in recentTasks {
+            if map[t.agent] == nil { order.append(t.agent) }
+            map[t.agent, default: []].append(t)
+        }
+        return order.map { name in
+            let list = map[name] ?? []
+            return AgentGroup(
+                id: name,
+                agent: name,
+                tasks: list,
+                totalTokens: list.reduce(0) { $0 + $1.tokens },
+                totalDurationSec: list.reduce(0) { $0 + $1.durationSec },
+                latestTimestamp: list.first?.timestamp ?? ""
+            )
+        }
+    }
+
+    func toggleAgentGroup(_ agent: String) {
+        if expandedAgents.contains(agent) {
+            expandedAgents.remove(agent)
+        } else {
+            expandedAgents.insert(agent)
+        }
+    }
 
     private var fastTimer: Timer?
     private var quotaTimer: Timer?
@@ -617,6 +672,16 @@ struct JarvisHUDView: View {
 
                 Spacer()
 
+                Button(action: { model.onResetPositionAndSize?() }) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.65))
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(Color.white.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
+                .help("Reset size & snap back to right edge")
+
                 Button(action: { model.refreshAll() }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11.5, weight: .medium))
@@ -822,66 +887,111 @@ struct JarvisHUDView: View {
                 }
             }
 
-            // 4. Recent Tasks (Tokens & Duration)
+            // 4. Recent Agents Dropdown (compact button -> expands into per-agent dropdowns)
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("RECENT AGENT TASKS")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.white.opacity(0.45))
-                    Spacer()
-                    let dayK = String(format: "%.1fk", Double(model.todayTokens) / 1000.0)
-                    Text("Today: \(dayK) tok")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.55))
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        model.showRecentDropdown.toggle()
+                    }
+                }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: model.showRecentDropdown ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.white.opacity(0.55))
+                        Text("RECENT AGENTS (\(model.groupedRecentAgents.count))")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white.opacity(0.65))
+                        Spacer()
+                        let dayK = String(format: "%.1fk", Double(model.todayTokens) / 1000.0)
+                        Text("Today: \(dayK) tok")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundColor(Color(red: 0.34, green: 0.78, blue: 1.0))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.05)))
+                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.09), lineWidth: 1))
                 }
+                .buttonStyle(.plain)
 
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 6) {
-                        if model.recentTasks.isEmpty {
-                            Text("No logged agent tasks yet.")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(.white.opacity(0.4))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, 8)
-                        } else {
-                            ForEach(model.recentTasks) { t in
-                                HStack(spacing: 8) {
-                                    Image(systemName: t.status == "SUCCESS" ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                        .font(.system(size: 11))
-                                        .foregroundColor(t.status == "SUCCESS" ? Color(red: 0.25, green: 0.85, blue: 0.48) : Color(red: 1.0, green: 0.40, blue: 0.38))
-
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        HStack(spacing: 5) {
-                                            Text(t.agent)
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundColor(.white)
-                                            Text(t.model)
-                                                .font(.system(size: 10, design: .monospaced))
-                                                .foregroundColor(.white.opacity(0.48))
-                                                .lineLimit(1)
+                if model.showRecentDropdown {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(spacing: 6) {
+                            if model.groupedRecentAgents.isEmpty {
+                                Text("No logged agent tasks yet.")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.white.opacity(0.4))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.vertical, 6)
+                            } else {
+                                ForEach(model.groupedRecentAgents) { group in
+                                    let isOpen = model.expandedAgents.contains(group.agent)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Button(action: {
+                                            withAnimation(.easeInOut(duration: 0.15)) {
+                                                model.toggleAgentGroup(group.agent)
+                                            }
+                                        }) {
+                                            HStack(spacing: 7) {
+                                                Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                                                    .font(.system(size: 9, weight: .semibold))
+                                                    .foregroundColor(.white.opacity(0.45))
+                                                Text(group.agent)
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .foregroundColor(.white)
+                                                Text("\(group.tasks.count)×")
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .foregroundColor(.white.opacity(0.48))
+                                                Spacer()
+                                                VStack(alignment: .trailing, spacing: 1) {
+                                                    Text(group.formattedTokens)
+                                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                                        .foregroundColor(.white.opacity(0.88))
+                                                    Text("\(group.formattedDuration) · \(group.latestTimestamp)")
+                                                        .font(.system(size: 9.5, design: .monospaced))
+                                                        .foregroundColor(.white.opacity(0.42))
+                                                }
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 7)
+                                            .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.04)))
                                         }
-                                        Text(t.timestamp)
-                                            .font(.system(size: 9.5, design: .monospaced))
-                                            .foregroundColor(.white.opacity(0.35))
-                                    }
+                                        .buttonStyle(.plain)
 
-                                    Spacer()
-
-                                    VStack(alignment: .trailing, spacing: 1) {
-                                        Text(t.formattedTokens)
-                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                            .foregroundColor(.white.opacity(0.88))
-                                        Text(t.formattedDuration)
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundColor(.white.opacity(0.45))
+                                        if isOpen {
+                                            VStack(spacing: 4) {
+                                                ForEach(group.tasks) { t in
+                                                    HStack(spacing: 7) {
+                                                        Image(systemName: t.status == "SUCCESS" ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                                            .font(.system(size: 10))
+                                                            .foregroundColor(t.status == "SUCCESS" ? Color(red: 0.25, green: 0.85, blue: 0.48) : Color(red: 1.0, green: 0.40, blue: 0.38))
+                                                        Text(t.model)
+                                                            .font(.system(size: 10, design: .monospaced))
+                                                            .foregroundColor(.white.opacity(0.65))
+                                                            .lineLimit(1)
+                                                        Text(t.timestamp)
+                                                            .font(.system(size: 9.5, design: .monospaced))
+                                                            .foregroundColor(.white.opacity(0.38))
+                                                        Spacer()
+                                                        Text("\(t.formattedTokens) · \(t.formattedDuration)")
+                                                            .font(.system(size: 10, design: .monospaced))
+                                                            .foregroundColor(.white.opacity(0.75))
+                                                    }
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 5)
+                                                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.03)))
+                                                }
+                                            }
+                                            .padding(.leading, 12)
+                                        }
                                     }
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.04)))
                             }
                         }
                     }
+                    .frame(maxHeight: .infinity)
+                } else {
+                    Spacer(minLength: 0)
                 }
             }
 
@@ -898,26 +1008,16 @@ struct JarvisHUDView: View {
             }
         }
         .padding(16)
-        .frame(width: 344, height: 560)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
-            UnevenRoundedRectangle(
-                topLeadingRadius: 20,
-                bottomLeadingRadius: 20,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: 0
-            )
-            .fill(Color(red: 0.06, green: 0.08, blue: 0.11).opacity(0.94))
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Color(red: 0.06, green: 0.08, blue: 0.11).opacity(0.94))
         )
         .overlay(
-            UnevenRoundedRectangle(
-                topLeadingRadius: 20,
-                bottomLeadingRadius: 20,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: 0
-            )
-            .stroke(Color.white.opacity(0.15), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.white.opacity(0.15), lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(0.55), radius: 22, x: -6, y: 0)
+        .shadow(color: Color.black.opacity(0.55), radius: 22, x: -4, y: 4)
     }
 
     private func llmTabButton(
@@ -964,14 +1064,15 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
     private var model: JarvisHUDModel?
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
+    private var savedExpandedFrame: NSRect?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let model = JarvisHUDModel()
         self.model = model
 
         let panel = EdgeDrawerPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 344, height: 560),
-            styleMask: [.borderless, .nonactivatingPanel],
+            contentRect: NSRect(x: 0, y: 0, width: 344, height: 520),
+            styleMask: [.borderless, .nonactivatingPanel, .resizable],
             backing: .buffered,
             defer: false
         )
@@ -979,6 +1080,9 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
+        panel.isMovableByWindowBackground = true
+        panel.minSize = NSSize(width: 290, height: 340)
+        panel.maxSize = NSSize(width: 640, height: 920)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let view = JarvisHUDView(model: model) {
@@ -990,21 +1094,56 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         model.onExpandChange = { [weak self] expanded in
             self?.positionPanel(expanded: expanded, animated: true)
         }
+        model.onResetPositionAndSize = { [weak self] in
+            self?.resetToDefaultFrame(animated: true)
+        }
 
-        positionPanel(expanded: true, animated: false)
+        resetToDefaultFrame(animated: false)
         panel.orderFrontRegardless()
         model.startPolling()
         registerHotKey()
     }
 
+    private func defaultExpandedFrame() -> NSRect {
+        guard let screen = NSScreen.main else {
+            return NSRect(x: 0, y: 0, width: 344, height: 520)
+        }
+        let vf = screen.visibleFrame
+        let w: CGFloat = 344
+        let h: CGFloat = 520
+        return NSRect(x: vf.maxX - w, y: vf.midY - (h / 2.0), width: w, height: h)
+    }
+
+    private func resetToDefaultFrame(animated: Bool) {
+        guard let panel else { return }
+        savedExpandedFrame = nil
+        let target = defaultExpandedFrame()
+        panel.minSize = NSSize(width: 290, height: 340)
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                panel.animator().setFrame(target, display: true)
+            }
+        } else {
+            panel.setFrame(target, display: true)
+        }
+    }
+
     private func positionPanel(expanded: Bool, animated: Bool) {
         guard let panel, let screen = NSScreen.main else { return }
         let vf = screen.visibleFrame
-        let w: CGFloat = expanded ? 344 : 22
-        let h: CGFloat = expanded ? 560 : 84
-        let x = vf.maxX - w
-        let y = vf.midY - (h / 2.0)
-        let target = NSRect(x: x, y: y, width: w, height: h)
+        let target: NSRect
+        if expanded {
+            panel.minSize = NSSize(width: 290, height: 340)
+            target = savedExpandedFrame ?? defaultExpandedFrame()
+        } else {
+            savedExpandedFrame = panel.frame
+            panel.minSize = NSSize(width: 22, height: 84)
+            let w: CGFloat = 22
+            let h: CGFloat = 84
+            target = NSRect(x: vf.maxX - w, y: vf.midY - (h / 2.0), width: w, height: h)
+        }
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.20
