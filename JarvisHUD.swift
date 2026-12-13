@@ -82,6 +82,7 @@ final class JarvisHUDModel: ObservableObject {
     private var quotaTimer: Timer?
     private var activityToken: NSObjectProtocol?
     private var initializedTab: Bool = false
+    private var lastMemoryWrite: Date = .distantPast
     private let home = NSHomeDirectory()
 
     func startPolling() {
@@ -135,7 +136,7 @@ final class JarvisHUDModel: ObservableObject {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let brainState = Self.loadBrainState(home: homeDir)
             let running = Self.loadActiveAgents()
-            let (tasks, dayTok, dayDur) = Self.loadRecentTasks(home: homeDir)
+            let (tasks, dayTok, dayDur, dailyHist, byAgent) = Self.loadRecentTasks(home: homeDir)
 
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -151,6 +152,7 @@ final class JarvisHUDModel: ObservableObject {
                 let tf = DateFormatter()
                 tf.dateFormat = "HH:mm:ss"
                 self.lastUpdated = tf.string(from: Date())
+                self.persistUsageMemory(dailyHistory: dailyHist, todayByAgent: byAgent, force: false)
             }
         }
     }
@@ -165,7 +167,82 @@ final class JarvisHUDModel: ObservableObject {
                 self.isRefreshingQuota = false
                 if !rows.isEmpty {
                     self.quotas = rows
+                    self.persistUsageMemory(dailyHistory: nil, todayByAgent: nil, force: true)
                 }
+            }
+        }
+    }
+
+    private func persistUsageMemory(
+        dailyHistory: [String: [String: Any]]?,
+        todayByAgent: [String: Int]?,
+        force: Bool
+    ) {
+        let now = Date()
+        if !force && now.timeIntervalSince(lastMemoryWrite) < 5.0 {
+            return
+        }
+        lastMemoryWrite = now
+
+        let homeDir = self.home
+        let activeBrain = self.brain.active
+        let quotasData: [[String: Any]] = self.quotas.map { q in
+            var d: [String: Any] = ["label": q.label, "detail": q.detail]
+            if let pct = q.pct { d["pct_remaining"] = pct }
+            return d
+        }
+        let activeData: [[String: Any]] = self.activeAgents.map { a in
+            ["name": a.name, "role": a.role, "model": a.model, "elapsed": a.elapsed]
+        }
+        let recentData: [[String: Any]] = self.recentTasks.prefix(15).map { t in
+            [
+                "timestamp": t.timestamp,
+                "agent": t.agent,
+                "model": t.model,
+                "status": t.status,
+                "duration_sec": t.durationSec,
+                "tokens": t.tokens,
+            ]
+        }
+        let dayTok = self.todayTokens
+        let dayDur = self.todayDurationSec
+
+        DispatchQueue.global(qos: .utility).async {
+            let memDir = URL(fileURLWithPath: "\(homeDir)/.cache/jarvis-hud")
+            let memFile = memDir.appendingPathComponent("usage-memory.json")
+            try? FileManager.default.createDirectory(at: memDir, withIntermediateDirectories: true)
+
+            // Preserve existing daily_history / by_agent if this was a quota-only write
+            var existingDaily: [String: Any] = [:]
+            var existingByAgent: [String: Int] = [:]
+            if let oldData = try? Data(contentsOf: memFile),
+               let oldObj = try? JSONSerialization.jsonObject(with: oldData) as? [String: Any] {
+                if let dh = oldObj["daily_history"] as? [String: Any] { existingDaily = dh }
+                if let td = oldObj["today"] as? [String: Any],
+                   let ba = td["by_agent"] as? [String: Int] { existingByAgent = ba }
+            }
+
+            let df = DateFormatter()
+            df.dateFormat = "yyyy-MM-dd"
+            let todayStr = df.string(from: now)
+
+            let payload: [String: Any] = [
+                "updated_at": ISO8601DateFormatter().string(from: now),
+                "active_brain": activeBrain,
+                "quotas": quotasData,
+                "active_agents": activeData,
+                "today": [
+                    "date": todayStr,
+                    "tokens": dayTok,
+                    "duration_sec": (dayDur * 10).rounded() / 10,
+                    "by_agent": todayByAgent ?? existingByAgent,
+                ],
+                "daily_history": dailyHistory ?? existingDaily,
+                "recent_tasks": recentData,
+            ]
+
+            if let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
+                try? jsonData.write(to: memFile, options: .atomic)
             }
         }
     }
@@ -218,11 +295,15 @@ final class JarvisHUDModel: ObservableObject {
     private nonisolated static func loadActiveAgents() -> [ActiveAgent] {
         let (_, psOut) = runShell("/bin/ps", args: ["-eo", "pid=,etime=,args="])
         var agents: [ActiveAgent] = []
+        var seenAgents = Set<String>()
         let knownNames = ["youssef", "ibrahim", "rami", "ali", "mazen", "hadi", "ultron", "karine", "job-hunter", "manal"]
 
         for rawLine in psOut.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.contains("agy-brain.sh run ") || line.contains("claude-brain.sh run ") {
+            if line.contains("JarvisHUD") || line.contains("ps -eo") { continue }
+
+            if line.contains("agy-brain.sh") && line.contains(" run ")
+                || line.contains("claude-brain.sh") && line.contains(" run ") {
                 let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
                 guard parts.count == 3 else { continue }
                 let pid = parts[0]
@@ -236,21 +317,58 @@ final class JarvisHUDModel: ObservableObject {
                 }
                 if let mIdx = tokens.firstIndex(of: "--model"), mIdx + 1 < tokens.count {
                     modelName = tokens[mIdx + 1]
+                } else if let eIdx = tokens.firstIndex(of: "--effort"), eIdx + 1 < tokens.count {
+                    modelName = "effort:\(tokens[eIdx + 1])"
                 }
-                agents.append(
-                    ActiveAgent(
-                        id: "proc-\(pid)",
-                        name: agentName.capitalized,
-                        role: cmd.contains("claude-brain.sh") ? "Claude subagent" : "AGY subagent",
-                        model: modelName,
-                        elapsed: etime
+                let key = agentName.lowercased()
+                if !seenAgents.contains(key) {
+                    seenAgents.insert(key)
+                    agents.append(
+                        ActiveAgent(
+                            id: "proc-\(pid)",
+                            name: agentName.capitalized,
+                            role: cmd.contains("claude-brain.sh") ? "Claude subagent" : "AGY subagent",
+                            model: shortenModel(modelName),
+                            elapsed: etime
+                        )
                     )
-                )
+                }
+            } else if line.contains("antigravity") && line.contains("--print") {
+                let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
+                guard parts.count == 3 else { continue }
+                let pid = parts[0]
+                let etime = parts[1]
+                let cmd = parts[2]
+                var matchedName = "Subagent"
+                let lowerCmd = cmd.lowercased()
+                for name in knownNames where lowerCmd.contains(name) {
+                    matchedName = name.capitalized
+                    break
+                }
+                let key = matchedName.lowercased()
+                if !seenAgents.contains(key) {
+                    seenAgents.insert(key)
+                    let tokens = cmd.split(separator: " ").map(String.init)
+                    var modelName = "agy"
+                    if let mIdx = tokens.firstIndex(of: "--model"), mIdx + 1 < tokens.count {
+                        modelName = tokens[mIdx + 1]
+                    }
+                    agents.append(
+                        ActiveAgent(
+                            id: "agy-\(pid)",
+                            name: matchedName,
+                            role: "AGY worker",
+                            model: shortenModel(modelName),
+                            elapsed: etime
+                        )
+                    )
+                }
             } else {
                 for name in knownNames {
-                    if line.contains("jarvis-\(name)") && !line.contains("JarvisHUD") {
+                    if line.contains("jarvis-\(name)") && !seenAgents.contains(name) {
                         let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
                         if parts.count >= 2 {
+                            seenAgents.insert(name)
                             agents.append(
                                 ActiveAgent(
                                     id: "aux-\(parts[0])",
@@ -268,10 +386,10 @@ final class JarvisHUDModel: ObservableObject {
         return agents
     }
 
-    private nonisolated static func loadRecentTasks(home: String) -> ([TaskRecord], Int, Double) {
+    private nonisolated static func loadRecentTasks(home: String) -> ([TaskRecord], Int, Double, [String: [String: Any]], [String: Int]) {
         let logPath = "\(home)/Library/Logs/jarvis-agy.log"
         guard let content = try? String(contentsOfFile: logPath, encoding: .utf8) else {
-            return ([], 0, 0)
+            return ([], 0, 0, [:], [:])
         }
 
         let df = DateFormatter()
@@ -281,8 +399,11 @@ final class JarvisHUDModel: ObservableObject {
         var records: [TaskRecord] = []
         var todayTok = 0
         var todayDur = 0.0
+        var todayByAgent: [String: Int] = [:]
+        var dailyTokMap: [String: Int] = [:]
+        var dailyDurMap: [String: Double] = [:]
+        var dailyCountMap: [String: Int] = [:]
 
-        // Format: 2026-12-13 14:23:20 agent=youssef model=gemini-4-neon-high status=ERROR dur=413.3s tokens=216580
         let lines = content.split(separator: "\n")
         for (idx, raw) in lines.enumerated() {
             let line = String(raw)
@@ -290,7 +411,7 @@ final class JarvisHUDModel: ObservableObject {
             let parts = line.split(separator: " ").map(String.init)
             guard parts.count >= 6 else { continue }
             let dateStr = parts[0]
-            let timeStr = String(parts[1].prefix(5)) // HH:MM
+            let timeStr = String(parts[1].prefix(5))
 
             var map: [String: String] = [:]
             for token in parts.dropFirst(2) {
@@ -306,9 +427,14 @@ final class JarvisHUDModel: ObservableObject {
             let dur = Double(durStr) ?? 0.0
             let tok = Int(map["tokens"] ?? "0") ?? 0
 
+            dailyTokMap[dateStr, default: 0] += tok
+            dailyDurMap[dateStr, default: 0.0] += dur
+            dailyCountMap[dateStr, default: 0] += 1
+
             if dateStr == todayPrefix {
                 todayTok += tok
                 todayDur += dur
+                todayByAgent[agent.capitalized, default: 0] += tok
             }
 
             records.append(
@@ -324,7 +450,16 @@ final class JarvisHUDModel: ObservableObject {
             )
         }
 
-        return (Array(records.suffix(18).reversed()), todayTok, todayDur)
+        var dailyHistory: [String: [String: Any]] = [:]
+        for day in dailyTokMap.keys.sorted().suffix(30) {
+            dailyHistory[day] = [
+                "tokens": dailyTokMap[day] ?? 0,
+                "duration_sec": ((dailyDurMap[day] ?? 0.0) * 10).rounded() / 10,
+                "tasks": dailyCountMap[day] ?? 0,
+            ]
+        }
+
+        return (Array(records.suffix(20).reversed()), todayTok, todayDur, dailyHistory, todayByAgent)
     }
 
     private nonisolated static func shortenModel(_ m: String) -> String {
@@ -395,8 +530,8 @@ final class JarvisHUDModel: ObservableObject {
         p.standardError = pipe
         do {
             try p.run()
-            p.waitUntilExit()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
             return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
         } catch {
             return (-1, "")
