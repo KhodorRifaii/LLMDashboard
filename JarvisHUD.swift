@@ -66,6 +66,7 @@ final class JarvisHUDModel: ObservableObject {
     @Published var isSwitching: Bool = false
     @Published var isRefreshingQuota: Bool = false
     @Published var switchMessage: String = ""
+    @Published var selectedTab: String = "agy" // "claude" or "agy" — browsing never switches!
 
     @Published var brain = BrainState()
     @Published var quotas: [QuotaRow] = []
@@ -79,22 +80,35 @@ final class JarvisHUDModel: ObservableObject {
 
     private var fastTimer: Timer?
     private var quotaTimer: Timer?
+    private var activityToken: NSObjectProtocol?
+    private var initializedTab: Bool = false
     private let home = NSHomeDirectory()
 
     func startPolling() {
+        // Prevent macOS App Nap from throttling live HUD auto-updates
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "JarvisHUD live auto-refresh"
+        )
+
         refreshFast()
         refreshQuota()
 
-        fastTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        let ft = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshFast()
             }
         }
-        quotaTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+        RunLoop.main.add(ft, forMode: .common)
+        fastTimer = ft
+
+        let qt = Timer(timeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshQuota()
             }
         }
+        RunLoop.main.add(qt, forMode: .common)
+        quotaTimer = qt
     }
 
     func setExpanded(_ expanded: Bool) {
@@ -126,6 +140,10 @@ final class JarvisHUDModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.brain = brainState
+                if !self.initializedTab {
+                    self.selectedTab = brainState.active
+                    self.initializedTab = true
+                }
                 self.activeAgents = running
                 self.recentTasks = tasks
                 self.todayTokens = dayTok
@@ -483,92 +501,144 @@ struct JarvisHUDView: View {
                 .help("Slide back to edge (Cmd+Shift+J)")
             }
 
-            // 1. Brain / LLM Switcher
-            VStack(alignment: .leading, spacing: 7) {
-                HStack {
-                    Text("ACTIVE BRAIN")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.white.opacity(0.45))
-                    Spacer()
+            // 1. LLM Tabs (click to inspect — does NOT switch until you click Switch inside!)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    llmTabButton(
+                        id: "claude",
+                        title: "Claude",
+                        isActiveBrain: model.brain.active == "claude",
+                        isSelected: model.selectedTab == "claude",
+                        accent: Color(red: 0.68, green: 0.48, blue: 1.0)
+                    )
+                    llmTabButton(
+                        id: "agy",
+                        title: "Antigravity",
+                        isActiveBrain: model.brain.active == "agy",
+                        isSelected: model.selectedTab == "agy",
+                        accent: Color(red: 0.34, green: 0.68, blue: 1.0)
+                    )
+                }
+
+                // Per-LLM Dashboard Card (status + explicit Switch button + LLM-specific quotas)
+                let viewingAgy = (model.selectedTab == "agy")
+                let accent = viewingAgy
+                    ? Color(red: 0.34, green: 0.68, blue: 1.0)
+                    : Color(red: 0.68, green: 0.48, blue: 1.0)
+                let isCurrentBrain = (model.brain.active == model.selectedTab)
+                let isRunning = viewingAgy ? model.brain.agyRunning : model.brain.claudeRunning
+                let filteredQuotas = model.quotas.filter { q in
+                    viewingAgy ? q.label.contains("Gemini") : q.label.contains("Claude")
+                }
+
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(isRunning ? Color(red: 0.25, green: 0.85, blue: 0.48) : Color.white.opacity(0.25))
+                                    .frame(width: 7, height: 7)
+                                Text(viewingAgy ? "Antigravity (Gemini)" : "Claude")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.white)
+                            }
+                            Text(isRunning ? "Session running" : "Session standby")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.45))
+                        }
+
+                        Spacer()
+
+                        if isCurrentBrain {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(Color(red: 0.25, green: 0.85, blue: 0.48))
+                                    .frame(width: 6, height: 6)
+                                Text("Active")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(Color(red: 0.25, green: 0.85, blue: 0.48))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color(red: 0.25, green: 0.85, blue: 0.48).opacity(0.14)))
+                        } else {
+                            Button(action: { model.switchBrain(to: model.selectedTab) }) {
+                                HStack(spacing: 5) {
+                                    if model.isSwitching {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.65)
+                                    } else {
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    Text(model.isSwitching ? "Switching…" : "Switch to \(viewingAgy ? "AGY" : "Claude")")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(accent.opacity(0.85)))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(model.isSwitching)
+                        }
+                    }
+
                     if !model.switchMessage.isEmpty {
                         Text(model.switchMessage)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundColor(Color(red: 0.38, green: 0.82, blue: 1.0))
-                    } else if !model.brain.reason.isEmpty {
-                        Text(model.brain.reason)
-                            .font(.system(size: 10))
-                            .foregroundColor(.white.opacity(0.38))
-                    }
-                }
-
-                HStack(spacing: 6) {
-                    brainButton(
-                        title: "Claude",
-                        subtitle: model.brain.claudeRunning ? "running" : "standby",
-                        active: model.brain.active == "claude",
-                        accent: Color(red: 0.68, green: 0.48, blue: 1.0)
-                    ) {
-                        model.switchBrain(to: "claude")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(accent)
                     }
 
-                    brainButton(
-                        title: "Antigravity",
-                        subtitle: model.brain.agyRunning ? "running" : "standby",
-                        active: model.brain.active == "agy",
-                        accent: Color(red: 0.34, green: 0.68, blue: 1.0)
-                    ) {
-                        model.switchBrain(to: "agy")
-                    }
-                }
-            }
+                    Divider().background(Color.white.opacity(0.08))
 
-            // 2. LLM Usage & Quotas
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("LLM USAGE & QUOTA")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.white.opacity(0.45))
-                    Spacer()
-                    if model.isRefreshingQuota {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .scaleEffect(0.7)
+                    HStack {
+                        Text("QUOTA & USAGE")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.white.opacity(0.42))
+                        Spacer()
+                        if model.isRefreshingQuota {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.65)
+                        }
                     }
-                }
 
-                if model.quotas.isEmpty {
-                    Text("Fetching quota from Antigravity…")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.white.opacity(0.45))
-                } else {
-                    ForEach(model.quotas) { q in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(q.label)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundColor(.white.opacity(0.88))
-                                Spacer()
-                                Text(q.detail)
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(q.tint)
-                            }
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule()
-                                        .fill(Color.white.opacity(0.08))
-                                    Capsule()
-                                        .fill(q.tint)
-                                        .frame(width: geo.size.width * CGFloat(q.pct ?? 0) / 100.0)
+                    if filteredQuotas.isEmpty {
+                        Text(model.quotas.isEmpty ? "Fetching live quota…" : "No quota data for this LLM")
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.45))
+                    } else {
+                        ForEach(filteredQuotas) { q in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(q.label)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundColor(.white.opacity(0.88))
+                                    Spacer()
+                                    Text(q.detail)
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(q.tint)
                                 }
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule()
+                                            .fill(Color.white.opacity(0.08))
+                                        Capsule()
+                                            .fill(q.tint)
+                                            .frame(width: geo.size.width * CGFloat(q.pct ?? 0) / 100.0)
+                                    }
+                                }
+                                .frame(height: 5)
                             }
-                            .frame(height: 5)
                         }
                     }
                 }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.04)))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(accent.opacity(0.28), lineWidth: 1))
             }
-            .padding(11)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.04)))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.07), lineWidth: 1))
 
             // 3. Active Agents Right Now
             VStack(alignment: .leading, spacing: 6) {
@@ -715,41 +785,34 @@ struct JarvisHUDView: View {
         .shadow(color: Color.black.opacity(0.55), radius: 22, x: -6, y: 0)
     }
 
-    private func brainButton(
+    private func llmTabButton(
+        id: String,
         title: String,
-        subtitle: String,
-        active: Bool,
-        accent: Color,
-        action: @escaping () -> Void
+        isActiveBrain: Bool,
+        isSelected: Bool,
+        accent: Color
     ) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(active ? accent : Color.white.opacity(0.22))
-                        .frame(width: 7, height: 7)
-                    Text(title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(active ? .white : .white.opacity(0.65))
-                }
-                Text(subtitle)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(active ? accent.opacity(0.9) : .white.opacity(0.35))
+        Button(action: { model.selectedTab = id }) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(isActiveBrain ? Color(red: 0.25, green: 0.85, blue: 0.48) : Color.white.opacity(0.22))
+                    .frame(width: 6, height: 6)
+                Text(title)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                    .foregroundColor(isSelected ? .white : .white.opacity(0.55))
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7)
             .background(
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(active ? accent.opacity(0.16) : Color.white.opacity(0.04))
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(isSelected ? accent.opacity(0.18) : Color.white.opacity(0.04))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(active ? accent.opacity(0.65) : Color.white.opacity(0.08), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 9)
+                    .stroke(isSelected ? accent.opacity(0.70) : Color.white.opacity(0.08), lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
-        .disabled(model.isSwitching)
     }
 }
 
