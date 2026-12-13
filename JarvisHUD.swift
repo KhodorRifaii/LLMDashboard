@@ -831,13 +831,13 @@ struct JarvisHUDView: View {
                                 return "\(model.todayTokens)"
                             }
                         }()
-                        Text("\(totalStr) tok")
+                        Text("\(totalStr) today")
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundColor(Color(red: 0.38, green: 0.72, blue: 1.0))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Capsule().fill(Color(red: 0.38, green: 0.72, blue: 1.0).opacity(0.14)))
-                            .help("Total tokens used across Jarvis and all agents today")
+                            .help("Total daily tokens used across Jarvis and all agents")
                     }
 
                     // Live Telegram / Brain status dot
@@ -1424,12 +1424,30 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         registerHotKey()
     }
 
-    private func showDynamicIslandToast(_ note: IslandNotification, forceShow: Bool) {
-        if !forceShow {
-            let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-            if terminalBundles.contains(frontBundle) {
-                return
+    private func isTerminalVisibleOnCurrentSpace() -> Bool {
+        guard let frontApp = NSWorkspace.shared.frontmostApplication,
+              let bundle = frontApp.bundleIdentifier,
+              terminalBundles.contains(bundle)
+        else {
+            return false
+        }
+        let frontPID = frontApp.processIdentifier
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return true
+        }
+        for win in list {
+            let pid = (win[kCGWindowOwnerPID as String] as? Int32) ?? 0
+            let layer = (win[kCGWindowLayer as String] as? Int) ?? -1
+            if pid == frontPID && layer == 0 {
+                return true
             }
+        }
+        return false
+    }
+
+    private func showDynamicIslandToast(_ note: IslandNotification, forceShow: Bool) {
+        if !forceShow && isTerminalVisibleOnCurrentSpace() {
+            return
         }
         guard let screen = NSScreen.main else { return }
 
