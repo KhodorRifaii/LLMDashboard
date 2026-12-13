@@ -608,48 +608,39 @@ struct JarvisHUDView: View {
         }
     }
 
-    // Razor-slim glowing side-edge tab tucked flush against right edge of MacBook screen
+    // Sleek movable collapsed pill: click to expand, drag anywhere (up/down/left/right) to reposition!
     private var collapsedTab: some View {
-        Button(action: { model.setExpanded(true) }) {
-            VStack(spacing: 6) {
-                Circle()
-                    .fill(
-                        !model.activeAgents.isEmpty
-                            ? Color(red: 0.25, green: 0.85, blue: 0.48)
-                            : (model.brain.active == "agy"
-                                ? Color(red: 0.35, green: 0.68, blue: 1.0)
-                                : Color(red: 0.68, green: 0.48, blue: 1.0))
-                    )
-                    .frame(width: 6, height: 6)
-                Image(systemName: "sparkles")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.85))
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundColor(.white.opacity(0.5))
-            }
-            .frame(width: 22, height: 84)
-            .background(
-                UnevenRoundedRectangle(
-                    topLeadingRadius: 12,
-                    bottomLeadingRadius: 12,
-                    bottomTrailingRadius: 0,
-                    topTrailingRadius: 0
+        VStack(spacing: 6) {
+            Circle()
+                .fill(
+                    !model.activeAgents.isEmpty
+                        ? Color(red: 0.25, green: 0.85, blue: 0.48)
+                        : (model.brain.active == "agy"
+                            ? Color(red: 0.35, green: 0.68, blue: 1.0)
+                            : Color(red: 0.68, green: 0.48, blue: 1.0))
                 )
-                .fill(Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.92))
-            )
-            .overlay(
-                UnevenRoundedRectangle(
-                    topLeadingRadius: 12,
-                    bottomLeadingRadius: 12,
-                    bottomTrailingRadius: 0,
-                    topTrailingRadius: 0
-                )
-                .stroke(Color.white.opacity(0.18), lineWidth: 1)
-            )
+                .frame(width: 6, height: 6)
+            Image(systemName: "sparkles")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.white.opacity(0.85))
+            Image(systemName: "chevron.left")
+                .font(.system(size: 8, weight: .bold))
+                .foregroundColor(.white.opacity(0.5))
         }
-        .buttonStyle(.plain)
-        .help("Open Jarvis HUD (Cmd+Shift+J)")
+        .frame(width: 26, height: 84)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.94))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.white.opacity(0.20), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            model.setExpanded(true)
+        }
+        .help("Click to open Jarvis HUD · Drag to move anywhere (Cmd+Shift+J)")
     }
 
     // Full frosted dark-glass side-edge HUD drawer
@@ -1065,6 +1056,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
     private var savedExpandedFrame: NSRect?
+    private var savedCollapsedOrigin: NSPoint?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let model = JarvisHUDModel()
@@ -1117,6 +1109,7 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
     private func resetToDefaultFrame(animated: Bool) {
         guard let panel else { return }
         savedExpandedFrame = nil
+        savedCollapsedOrigin = nil
         let target = defaultExpandedFrame()
         panel.minSize = NSSize(width: 290, height: 340)
         if animated {
@@ -1135,14 +1128,16 @@ final class HUDAppDelegate: NSObject, NSApplicationDelegate {
         let vf = screen.visibleFrame
         let target: NSRect
         if expanded {
+            savedCollapsedOrigin = panel.frame.origin
             panel.minSize = NSSize(width: 290, height: 340)
             target = savedExpandedFrame ?? defaultExpandedFrame()
         } else {
             savedExpandedFrame = panel.frame
-            panel.minSize = NSSize(width: 22, height: 84)
-            let w: CGFloat = 22
+            panel.minSize = NSSize(width: 26, height: 84)
+            let w: CGFloat = 26
             let h: CGFloat = 84
-            target = NSRect(x: vf.maxX - w, y: vf.midY - (h / 2.0), width: w, height: h)
+            let origin = savedCollapsedOrigin ?? NSPoint(x: vf.maxX - w, y: vf.midY - (h / 2.0))
+            target = NSRect(origin: origin, size: NSSize(width: w, height: h))
         }
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
