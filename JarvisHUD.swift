@@ -99,6 +99,7 @@ final class JarvisHUDModel: ObservableObject {
     @Published var activeAgents: [ActiveAgent] = []
     @Published var recentTasks: [TaskRecord] = []
     @Published var todayTokens: Int = 0
+    @Published var jarvisTodayTokens: Int = 0
     @Published var todayDurationSec: Double = 0
     @Published var lastUpdated: String = ""
 
@@ -207,6 +208,7 @@ final class JarvisHUDModel: ObservableObject {
                 self.activeAgents = running
                 self.recentTasks = tasks
                 self.todayTokens = dayTok
+                self.jarvisTodayTokens = byAgent["Jarvis"] ?? 0
                 self.todayDurationSec = dayDur
                 let tf = DateFormatter()
                 tf.dateFormat = "HH:mm:ss"
@@ -684,6 +686,19 @@ struct JarvisHUDView: View {
                     Text("Jarvis HUD")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(.white)
+
+                    // Live Jarvis token count right next to his name
+                    if model.jarvisTodayTokens > 0 {
+                        let jTok = model.jarvisTodayTokens >= 1000
+                            ? String(format: "%.1fk", Double(model.jarvisTodayTokens) / 1000.0)
+                            : "\(model.jarvisTodayTokens)"
+                        Text("\(jTok) tok")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundColor(Color(red: 0.38, green: 0.72, blue: 1.0))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color(red: 0.38, green: 0.72, blue: 1.0).opacity(0.14)))
+                    }
 
                     // Live Telegram / Brain status dot
                     Circle()
