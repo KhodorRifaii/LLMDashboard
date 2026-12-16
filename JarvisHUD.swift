@@ -31,10 +31,12 @@ struct ActiveAgent: Identifiable, Equatable {
 
 struct LiveJarvisInfo: Equatable {
     var isWorking: Bool = false
+    var endedWithFinalReply: Bool = false
     var model: String = "auto"
     var todayTokens: Int = 0
     var todayCacheTokens: Int = 0
     var lastTurnTime: String = ""
+    var lastTurnKey: String = ""
 }
 
 struct IslandNotification: Equatable {
@@ -114,6 +116,18 @@ final class JarvisHUDModel: ObservableObject {
     private var seenTaskIDs = Set<String>()
     private var didSeedTasks: Bool = false
     private var wasJarvisWorking: Bool = false
+    private var notifiedTurnKeys = Set<String>()
+    private var notifiedTurnOrder: [String] = []
+
+    private func recordNotifiedTurn(_ key: String) {
+        guard !key.isEmpty, !notifiedTurnKeys.contains(key) else { return }
+        notifiedTurnKeys.insert(key)
+        notifiedTurnOrder.append(key)
+        if notifiedTurnOrder.count > 200 {
+            let oldest = notifiedTurnOrder.removeFirst()
+            notifiedTurnKeys.remove(oldest)
+        }
+    }
 
     func toggleTaskDetail(_ id: String) {
         if expandedTaskIDs.contains(id) {
@@ -180,16 +194,31 @@ final class JarvisHUDModel: ObservableObject {
         let homeDir = self.home
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let brainState = Self.loadBrainState(home: homeDir)
-            let liveJ = Self.loadLiveJarvisSession(home: homeDir)
-            let running = Self.loadActiveAgents()
-            let (tasks, dayTok, dayDur, dailyHist, byAgent) = Self.loadRecentTasks(home: homeDir)
+            let psRunning = Self.loadActiveAgents()
+            let (tasks, dayTok, dayDur, dailyHist, byAgent, headlessConvIDs) = Self.loadRecentTasks(home: homeDir)
+            let brainSnap = Self.loadLiveBrainSnapshot(home: homeDir, headlessConvIDs: headlessConvIDs)
+            let liveJ = brainSnap.jarvis
+
+            // Merge process-based agents (agy-brain.sh / claude-brain.sh) with native in-process subagents
+            var running = psRunning
+            let psNames = Set(psRunning.map { $0.name.lowercased() })
+            var seenNativeIDs = Set<String>()
+            for sub in brainSnap.activeSubagents {
+                if !psNames.contains(sub.name.lowercased()), seenNativeIDs.insert(sub.id).inserted {
+                    running.append(sub)
+                }
+            }
 
             let headlessJarvisTok = byAgent["Jarvis"] ?? 0
             let totalJarvisTok = headlessJarvisTok + liveJ.todayTokens
-            let combinedTodayTok = dayTok + liveJ.todayTokens
+            let nativeSubagentTotalTok = brainSnap.subagentTokensToday.values.reduce(0, +)
+            let combinedTodayTok = dayTok + liveJ.todayTokens + nativeSubagentTotalTok
 
             var mergedByAgent = byAgent
             mergedByAgent["Jarvis"] = totalJarvisTok
+            for (agentName, tok) in brainSnap.subagentTokensToday {
+                mergedByAgent[agentName, default: 0] += tok
+            }
 
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -209,33 +238,65 @@ final class JarvisHUDModel: ObservableObject {
                 self.lastUpdated = tf.string(from: Date())
                 self.persistUsageMemory(dailyHistory: dailyHist, todayByAgent: mergedByAgent, force: false)
 
-                // Notify via Dynamic Island if a new agent task finished/failed or Jarvis finished working
+                // Notify via Dynamic Island if a new headless task, native subagent, or Jarvis turn finished
                 if !self.didSeedTasks {
                     self.seenTaskIDs = Set(tasks.map(\.id))
+                    self.recordNotifiedTurn(liveJ.lastTurnKey)
+                    for sub in brainSnap.completedSubagents {
+                        self.recordNotifiedTurn(sub.turnKey)
+                    }
+                    self.wasJarvisWorking = liveJ.isWorking
                     self.didSeedTasks = true
-                } else if let newest = tasks.first, !self.seenTaskIDs.contains(newest.id) {
-                    for t in tasks { self.seenTaskIDs.insert(t.id) }
-                    let failed = (newest.status != "SUCCESS")
-                    let title = failed
-                        ? "\(newest.agent) failed · \(newest.formattedDuration)"
-                        : "\(newest.agent) finished · \(newest.formattedTokens) (\(newest.formattedDuration))"
-                    let sub = failed
-                        ? (newest.errorReason ?? newest.taskTitle)
-                        : newest.taskTitle
-                    self.onIslandNotify?(IslandNotification(title: title, subtitle: sub, isError: failed))
-                } else if self.wasJarvisWorking && !liveJ.isWorking {
-                    let tokStr = totalJarvisTok >= 1000
-                        ? String(format: "%.1fk tok today", Double(totalJarvisTok) / 1000.0)
-                        : "\(totalJarvisTok) tok today"
-                    self.onIslandNotify?(
-                        IslandNotification(
-                            title: "Jarvis finished",
-                            subtitle: "\(liveJ.model) · \(tokStr)",
-                            isError: false
+                } else {
+                    var didNotifyOther = false
+                    if let newest = tasks.first, !self.seenTaskIDs.contains(newest.id) {
+                        for t in tasks { self.seenTaskIDs.insert(t.id) }
+                        let failed = (newest.status != "SUCCESS")
+                        let title = failed
+                            ? "\(newest.agent) failed · \(newest.formattedDuration)"
+                            : "\(newest.agent) finished · \(newest.formattedTokens) (\(newest.formattedDuration))"
+                        let sub = failed
+                            ? (newest.errorReason ?? newest.taskTitle)
+                            : newest.taskTitle
+                        didNotifyOther = true
+                        self.onIslandNotify?(IslandNotification(title: title, subtitle: sub, isError: failed))
+                    } else if let doneSub = brainSnap.completedSubagents.first(where: {
+                        !$0.turnKey.isEmpty && !self.notifiedTurnKeys.contains($0.turnKey)
+                    }) {
+                        self.recordNotifiedTurn(doneSub.turnKey)
+                        let tokStr = doneSub.tokens >= 1000
+                            ? String(format: "%.1fk tok", Double(doneSub.tokens) / 1000.0)
+                            : "\(doneSub.tokens) tok"
+                        didNotifyOther = true
+                        self.onIslandNotify?(
+                            IslandNotification(
+                                title: "\(doneSub.name) finished",
+                                subtitle: "\(doneSub.model) · \(tokStr) · \(doneSub.role)",
+                                isError: false
+                            )
                         )
-                    )
+                    } else if self.wasJarvisWorking
+                        && !liveJ.isWorking
+                        && liveJ.endedWithFinalReply
+                        && !liveJ.lastTurnKey.isEmpty
+                        && !self.notifiedTurnKeys.contains(liveJ.lastTurnKey)
+                    {
+                        self.recordNotifiedTurn(liveJ.lastTurnKey)
+                        let tokStr = totalJarvisTok >= 1000
+                            ? String(format: "%.1fk tok today", Double(totalJarvisTok) / 1000.0)
+                            : "\(totalJarvisTok) tok today"
+                        self.onIslandNotify?(
+                            IslandNotification(
+                                title: "Jarvis finished",
+                                subtitle: "\(liveJ.model) · \(tokStr)",
+                                isError: false
+                            )
+                        )
+                    }
+                    if !didNotifyOther {
+                        self.wasJarvisWorking = liveJ.isWorking
+                    }
                 }
-                self.wasJarvisWorking = liveJ.isWorking
             }
         }
     }
@@ -477,85 +538,325 @@ final class JarvisHUDModel: ObservableObject {
         return agents
     }
 
-    private nonisolated static func loadLiveJarvisSession(home: String) -> LiveJarvisInfo {
-        var info = LiveJarvisInfo()
+    private struct CompletedNativeSubagent {
+        let name: String
+        let role: String
+        let model: String
+        let tokens: Int
+        let turnKey: String
+        let modDate: Date
+    }
+
+    private struct LiveBrainSnapshot {
+        var jarvis = LiveJarvisInfo()
+        var activeSubagents: [ActiveAgent] = []
+        var completedSubagents: [CompletedNativeSubagent] = []
+        var subagentTokensToday: [String: Int] = [:]
+    }
+
+    private nonisolated static func unquoteArg(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("\""), trimmed.hasSuffix("\""), trimmed.count >= 2,
+           let data = trimmed.data(using: .utf8),
+           let decoded = try? JSONSerialization.jsonObject(with: data) as? String {
+            return decoded
+        }
+        return trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+    }
+
+    private nonisolated static func extractConversationID(from content: String) -> String? {
+        guard let keyRange = content.range(of: "\"conversationId\"") else { return nil }
+        let afterKey = content[keyRange.upperBound...]
+        guard let colon = afterKey.firstIndex(of: ":") else { return nil }
+        let afterColon = afterKey[afterKey.index(after: colon)...]
+        guard let q1 = afterColon.firstIndex(of: "\"") else { return nil }
+        let rest = afterColon[afterColon.index(after: q1)...]
+        guard let q2 = rest.firstIndex(of: "\"") else { return nil }
+        let id = String(rest[..<q2]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return id.isEmpty ? nil : id
+    }
+
+    private nonisolated static func formatElapsed(since start: Date?, now: Date) -> String {
+        guard let start else { return "live" }
+        let secs = max(0, Int(now.timeIntervalSince(start)))
+        let h = secs / 3600
+        let m = (secs % 3600) / 60
+        let s = secs % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    private nonisolated static func loadLiveBrainSnapshot(
+        home: String,
+        headlessConvIDs: Set<String> = []
+    ) -> LiveBrainSnapshot {
+        var snapshot = LiveBrainSnapshot()
         let brainRoot = URL(fileURLWithPath: "\(home)/.gemini/antigravity-cli/brain")
         let fm = FileManager.default
         guard let dirs = try? fm.contentsOfDirectory(at: brainRoot, includingPropertiesForKeys: nil) else {
-            return info
+            return snapshot
         }
 
-        // Find the most recently modified transcript.jsonl across active Antigravity sessions
-        var newestURL: URL?
-        var newestMod: Date = .distantPast
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-36 * 3600)
+
+        var candidates: [(sessionID: String, url: URL, mod: Date)] = []
+        var allCandidates: [(sessionID: String, url: URL, mod: Date)] = []
         for dir in dirs {
             let tURL = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
             if let attrs = try? fm.attributesOfItem(atPath: tURL.path),
-               let mod = attrs[.modificationDate] as? Date,
-               mod > newestMod {
-                newestMod = mod
-                newestURL = tURL
+               let mod = attrs[.modificationDate] as? Date {
+                let entry = (dir.lastPathComponent, tURL, mod)
+                allCandidates.append(entry)
+                if mod >= cutoff {
+                    candidates.append(entry)
+                }
             }
         }
-
-        guard let transcriptURL = newestURL,
-              let content = try? String(contentsOf: transcriptURL, encoding: .utf8)
-        else {
-            return info
+        if candidates.isEmpty {
+            candidates = Array(allCandidates.sorted { $0.mod > $1.mod }.prefix(10))
+        } else {
+            candidates.sort { $0.mod > $1.mod }
         }
 
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd"
         df.timeZone = TimeZone(identifier: "UTC")
-        let todayUTC = df.string(from: Date())
+        let todayUTC = df.string(from: now)
 
-        var totalTok = 0
-        var totalCache = 0
-        var lastModel = "auto"
-        var lastSource = ""
-        var lastType = ""
-        var lastHasToolCalls = false
-        var lastCreated = ""
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
 
-        for rawLine in content.split(separator: "\n") {
-            guard let data = String(rawLine).data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { continue }
+        struct ParsedTranscript {
+            let sessionID: String
+            let modDate: Date
+            let firstCreatedDate: Date?
+            let lastTurnStartDate: Date?
+            let isNativeSubagent: Bool
+            let isHeadlessManaged: Bool
+            let isWorking: Bool
+            let endedWithFinalReply: Bool
+            let model: String
+            let todayTokens: Int
+            let todayCacheTokens: Int
+            let lastCreated: String
+            let lastTurnKey: String
+        }
 
-            let created = (obj["created_at"] as? String) ?? ""
-            let source = (obj["source"] as? String) ?? ""
-            let type = (obj["type"] as? String) ?? ""
-            if let m = obj["model"] as? String, !m.isEmpty {
-                lastModel = m
+        var parsedList: [ParsedTranscript] = []
+        var subagentMeta: [String: (name: String, role: String)] = [:]
+
+        for item in candidates {
+            guard let content = try? String(contentsOf: item.url, encoding: .utf8) else { continue }
+
+            var firstLineSeen = false
+            var firstType = ""
+            var firstContent = ""
+            var firstCreatedDate: Date? = nil
+            var lastTurnStartDate: Date? = nil
+            var totalTok = 0
+            var totalCache = 0
+            var lastModel = "auto"
+            var lastSource = ""
+            var lastType = ""
+            var lastStatus = ""
+            var lastHasToolCalls = false
+            var lastCreated = ""
+            var lastStepIndex = -1
+            var pendingInvocations: [(name: String, role: String)] = []
+
+            for rawLine in content.split(separator: "\n") {
+                guard let data = String(rawLine).data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else { continue }
+
+                let created = (obj["created_at"] as? String) ?? ""
+                let source = (obj["source"] as? String) ?? ""
+                let type = (obj["type"] as? String) ?? ""
+                let status = (obj["status"] as? String) ?? ""
+
+                if !firstLineSeen {
+                    firstLineSeen = true
+                    firstType = type
+                    firstContent = String(((obj["content"] as? String) ?? "").prefix(400))
+                    firstCreatedDate = iso.date(from: created)
+                }
+
+                if type == "SYSTEM_MESSAGE" || type == "USER_INPUT" {
+                    if let d = iso.date(from: created) {
+                        lastTurnStartDate = d
+                    }
+                }
+
+                if type == "PLANNER_RESPONSE" {
+                    // All tool results for the previous turn arrive before the next PLANNER_RESPONSE;
+                    // clearing here prevents a failed invoke_subagent from shifting later subagent names.
+                    pendingInvocations.removeAll()
+                }
+
+                if let m = obj["model"] as? String, !m.isEmpty {
+                    lastModel = m
+                }
+                lastSource = source
+                lastType = type
+                lastStatus = status
+
+                if let tc = obj["tool_calls"] as? [[String: Any]], !tc.isEmpty {
+                    lastHasToolCalls = true
+                    for call in tc {
+                        if (call["name"] as? String) == "invoke_subagent",
+                           let args = call["args"] as? [String: Any] {
+                            let rawName = (args["TypeName"] as? String) ?? "subagent"
+                            let rawRole = (args["Role"] as? String) ?? "Native subagent"
+                            pendingInvocations.append((
+                                name: unquoteArg(rawName).capitalized,
+                                role: unquoteArg(rawRole)
+                            ))
+                        }
+                    }
+                } else if let tc = obj["tool_calls"] as? [Any], !tc.isEmpty {
+                    lastHasToolCalls = true
+                } else {
+                    lastHasToolCalls = false
+                }
+
+                if type == "GENERIC",
+                   let text = obj["content"] as? String,
+                   text.contains("Created the following subagent:"),
+                   !text.contains("Command exited with code "),
+                   let convID = extractConversationID(from: text) {
+                    if !pendingInvocations.isEmpty {
+                        subagentMeta[convID] = pendingInvocations.removeFirst()
+                    } else if subagentMeta[convID] == nil {
+                        subagentMeta[convID] = (name: "Subagent", role: "Native subagent")
+                    }
+                }
+
+                lastCreated = created
+                if let idx = obj["step_index"] as? Int {
+                    lastStepIndex = idx
+                }
+
+                if created.hasPrefix(todayUTC) {
+                    let inp = (obj["input_tokens"] as? Int) ?? 0
+                    let out = (obj["output_tokens"] as? Int) ?? 0
+                    let cache = (obj["cache_read_tokens"] as? Int) ?? 0
+                    totalTok += (inp + out)
+                    totalCache += cache
+                }
             }
-            lastSource = source
-            lastType = type
-            lastHasToolCalls = (obj["tool_calls"] != nil)
-            lastCreated = created
 
-            if created.hasPrefix(todayUTC) {
-                let inp = (obj["input_tokens"] as? Int) ?? 0
-                let out = (obj["output_tokens"] as? Int) ?? 0
-                let cache = (obj["cache_read_tokens"] as? Int) ?? 0
-                totalTok += (inp + out)
-                totalCache += cache
+            let ageSec = now.timeIntervalSince(item.mod)
+            let isCanceled = (lastStatus == "CANCELED")
+            let isTransientPlannerError = (lastType == "PLANNER_RESPONSE" && lastStatus == "ERROR")
+            let pendingTurn = !isCanceled && (
+                lastSource == "USER_EXPLICIT"
+                || lastType == "USER_INPUT"
+                || lastType == "TOOL_RESPONSE"
+                || lastType == "GENERIC"
+                || lastType == "SYSTEM_MESSAGE"
+                || lastType == "ERROR_MESSAGE"
+                || isTransientPlannerError
+                || lastHasToolCalls
+            )
+            let isFinalReply = (lastType == "PLANNER_RESPONSE" && lastStatus == "DONE" && !lastHasToolCalls)
+
+            let isNativeSub = (firstType == "SYSTEM_MESSAGE")
+            let isHeadlessSub = firstContent.contains("You are running as Jarvis subagent **")
+            let isHeadlessSched = firstContent.contains("Run the morning briefing now:")
+                || firstContent.contains("Run the evening wrap-up now:")
+                || firstContent.contains("Run the daily job hunt now:")
+            let isLoggedHeadless = headlessConvIDs.contains(item.sessionID)
+
+            parsedList.append(
+                ParsedTranscript(
+                    sessionID: item.sessionID,
+                    modDate: item.mod,
+                    firstCreatedDate: firstCreatedDate,
+                    lastTurnStartDate: lastTurnStartDate,
+                    isNativeSubagent: isNativeSub,
+                    isHeadlessManaged: isHeadlessSub || isHeadlessSched || isLoggedHeadless,
+                    isWorking: pendingTurn && ageSec < 300.0,
+                    endedWithFinalReply: isFinalReply,
+                    model: shortenModel(lastModel),
+                    todayTokens: totalTok,
+                    todayCacheTokens: totalCache,
+                    lastCreated: lastCreated,
+                    lastTurnKey: "\(item.sessionID):\(lastStepIndex):\(lastCreated)"
+                )
+            )
+        }
+
+        // Classify parsed transcripts into interactive Jarvis vs native subagents
+        var primaryJarvis: ParsedTranscript? = nil
+        var jarvisTodayTok = 0
+        var jarvisTodayCache = 0
+
+        for parsed in parsedList {
+            if parsed.isHeadlessManaged {
+                // Already tracked by ps (loadActiveAgents) and jarvis-agy.log (loadRecentTasks)
+                continue
+            }
+            if parsed.isNativeSubagent || subagentMeta[parsed.sessionID] != nil {
+                let meta = subagentMeta[parsed.sessionID] ?? (name: "Subagent", role: "Native subagent")
+                if parsed.todayTokens > 0 {
+                    snapshot.subagentTokensToday[meta.name, default: 0] += parsed.todayTokens
+                }
+                if parsed.isWorking {
+                    snapshot.activeSubagents.append(
+                        ActiveAgent(
+                            id: "native-\(parsed.sessionID)",
+                            name: meta.name,
+                            role: meta.role,
+                            model: parsed.model,
+                            elapsed: formatElapsed(since: parsed.lastTurnStartDate ?? parsed.firstCreatedDate, now: now)
+                        )
+                    )
+                } else if parsed.endedWithFinalReply {
+                    snapshot.completedSubagents.append(
+                        CompletedNativeSubagent(
+                            name: meta.name,
+                            role: meta.role,
+                            model: parsed.model,
+                            tokens: parsed.todayTokens,
+                            turnKey: parsed.lastTurnKey,
+                            modDate: parsed.modDate
+                        )
+                    )
+                }
+                continue
+            }
+
+            // Interactive Jarvis session
+            jarvisTodayTok += parsed.todayTokens
+            jarvisTodayCache += parsed.todayCacheTokens
+            if primaryJarvis == nil {
+                primaryJarvis = parsed
             }
         }
 
-        let ageSec = Date().timeIntervalSince(newestMod)
-        let pendingTurn = (lastSource == "USER_EXPLICIT" || lastType == "USER_INPUT" || lastType == "TOOL_RESPONSE" || lastHasToolCalls)
-        info.isWorking = (pendingTurn && ageSec < 180.0) || (ageSec < 4.0)
-        info.model = shortenModel(lastModel)
-        info.todayTokens = totalTok
-        info.todayCacheTokens = totalCache
-        info.lastTurnTime = lastCreated
-        return info
+        snapshot.completedSubagents.sort { $0.modDate > $1.modDate }
+
+        if let p = primaryJarvis {
+            snapshot.jarvis = LiveJarvisInfo(
+                isWorking: p.isWorking,
+                endedWithFinalReply: p.endedWithFinalReply,
+                model: p.model,
+                todayTokens: jarvisTodayTok,
+                todayCacheTokens: jarvisTodayCache,
+                lastTurnTime: p.lastCreated,
+                lastTurnKey: p.lastTurnKey
+            )
+        }
+        return snapshot
     }
 
-    private nonisolated static func loadRecentTasks(home: String) -> ([TaskRecord], Int, Double, [String: [String: Any]], [String: Int]) {
+    private nonisolated static func loadRecentTasks(home: String) -> ([TaskRecord], Int, Double, [String: [String: Any]], [String: Int], Set<String>) {
         let logPath = "\(home)/Library/Logs/jarvis-agy.log"
         guard let content = try? String(contentsOfFile: logPath, encoding: .utf8) else {
-            return ([], 0, 0, [:], [:])
+            return ([], 0, 0, [:], [:], [])
         }
 
         let df = DateFormatter()
@@ -569,6 +870,7 @@ final class JarvisHUDModel: ObservableObject {
         var dailyTokMap: [String: Int] = [:]
         var dailyDurMap: [String: Double] = [:]
         var dailyCountMap: [String: Int] = [:]
+        var headlessConvIDs = Set<String>()
 
         let lines = content.split(separator: "\n")
         for (idx, raw) in lines.enumerated() {
@@ -614,6 +916,9 @@ final class JarvisHUDModel: ObservableObject {
             let durStr = (map["dur"] ?? "0s").replacingOccurrences(of: "s", with: "")
             let dur = Double(durStr) ?? 0.0
             let tok = Int(map["tokens"] ?? "0") ?? 0
+            if let conv = map["conv"], !conv.isEmpty {
+                headlessConvIDs.insert(conv)
+            }
             if status != "SUCCESS" && errorReason == nil {
                 errorReason = "Failed (status: \(status)) — check ~/Library/Logs/jarvis-agy.log"
             }
@@ -653,7 +958,7 @@ final class JarvisHUDModel: ObservableObject {
             ]
         }
 
-        return (Array(records.suffix(25).reversed()), todayTok, todayDur, dailyHistory, todayByAgent)
+        return (Array(records.suffix(25).reversed()), todayTok, todayDur, dailyHistory, todayByAgent, headlessConvIDs)
     }
 
     private nonisolated static func shortenModel(_ m: String) -> String {
